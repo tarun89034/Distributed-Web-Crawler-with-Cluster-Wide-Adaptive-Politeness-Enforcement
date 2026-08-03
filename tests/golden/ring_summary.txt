@@ -1,0 +1,9 @@
+Consistent Hash Ring — summary
+  Physical nodes          2
+  Virtual nodes           6
+  Virtual nodes per node  3
+  Ring size (positions)   6
+  Hash range              02370143 … 91888535 (scaled of 256-bit space)
+  Average spacing         16.6667% of ring
+  Largest gap             39.4238% of ring (2.37x average)
+  Smallest gap            1.1215% of ring (0.07x average)

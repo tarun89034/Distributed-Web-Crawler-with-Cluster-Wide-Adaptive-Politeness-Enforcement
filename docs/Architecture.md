@@ -213,6 +213,51 @@ SHA-256 is chosen for its uniform output distribution, not its cryptographic
 strength; `HashFunction` is a Protocol so it can be swapped (for a faster
 non-cryptographic digest, say) without touching ring logic.
 
+### Ring visualization (and why it is separated)
+
+`crawler.presentation.status.RingVisualizer` renders a ring as ASCII —
+`pretty()` (spaced-out ring walk), `compact()` (one dense line per replica),
+`summary()` (aggregate statistics), plus `validate()` and `statistics()`.
+
+**It is deliberately not a method on the ring.** The separation buys several
+things that a `ConsistentHashRing.render()` would not:
+
+1. **The ownership algorithm stays free of presentation concerns.** The ring
+   answers exactly one question — who owns this domain — and nothing in the
+   lookup path exists to make output pretty. Formatting choices (scaling
+   positions, eliding long output, column widths) cannot leak into placement
+   or resolution.
+2. **The input is data, not an object graph.** The visualizer consumes a
+   `RingSnapshot` — an immutable core model. It never imports
+   `infrastructure.hashing`, so it can render a ring reconstructed from a
+   status endpoint, a log line, or a test fixture, with no live ring and no
+   hash function in the process. Tests exploit this: most build snapshots by
+   hand at exact positions, which pins the arithmetic precisely.
+3. **Rendering can churn without risking ownership.** Output format is the
+   part most likely to be tweaked. Keeping it in another layer means those
+   changes cannot alter a single ownership decision — a golden-file diff is
+   the whole blast radius.
+4. **It respects the dependency rule.** `presentation` depends on `core`
+   only. The visualizer declares `DEFAULT_HASH_SPACE_SIZE` itself rather than
+   importing SHA-256's from infrastructure; a test pins the two values
+   together so they cannot drift.
+
+Detection is reporting, not enforcement: `validate()` returns
+`RingIssue` values for an empty ring, duplicated `(node_id, virtual_index)`
+identities, and non-monotonic positions — and never raises. A status surface
+must be able to *display* a malformed ring rather than fail while explaining
+it, so the renderers surface findings inline instead. Note that replicas
+sharing a *position* are legal (the ring orders collisions deliberately) and
+are therefore not reported; only duplicate identities are.
+
+Two reported figures are worth defining precisely. **Ring size** counts
+*distinct occupied positions*, which drops below the virtual node count
+exactly when replicas collide — making it the direct read-out of collision
+pressure. **Average spacing** is always `hash_space_size / ring_size`, since
+the arcs tile the keyspace; it is reported as the reference that largest and
+smallest gap are judged against, which is what actually reveals an uneven
+ring.
+
 ### Trade-offs accepted
 
 - **Ring rebuild on removal is O(N·V)** — removal filters the sorted list.
@@ -255,7 +300,7 @@ Each subsequent milestone fills in a hole that already has a shape:
 | Bloom filter | `infrastructure/persistence` | `BloomRepository` | none |
 | Token-bucket rate limiting | `infrastructure/scheduling` | `Scheduler`, uses `RateRepository` | none |
 | Fetching & parsing | `infrastructure/http` | `Fetcher`, `Parser` | none |
-| Status/monitoring | `presentation/status` | `StatusReporter` | none |
+| Status/monitoring | `presentation/status` | `StatusReporter` | none (ring visualization already landed here) |
 | Event dispatcher | `infrastructure/messaging` | consumes `core.events` | none |
 
 The intended end state for each milestone: write the adapter, add its wiring

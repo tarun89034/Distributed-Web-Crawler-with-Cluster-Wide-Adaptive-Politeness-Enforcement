@@ -59,6 +59,47 @@ Benchmark the hash ring (10k domains across 3/6/12 nodes):
 uv run python scripts/benchmark_hashring.py
 ```
 
+## Inspecting the ring
+
+`RingVisualizer` renders any `RingSnapshot` as ASCII — for debugging now and
+status endpoints later. It reads the snapshot only, never the ring:
+
+```python
+from crawler.presentation.status import RingVisualizer
+
+visualizer = RingVisualizer(ring.snapshot())
+print(visualizer.pretty(max_entries=4))   # spaced-out ring walk
+print(visualizer.compact())               # one dense line per replica
+print(visualizer.summary())               # aggregate statistics
+visualizer.validate()                     # empty / duplicate / unsorted findings
+```
+
+```
+=================================================
+
+Consistent Hash Ring
+
+-------------------------------------------------
+
+02370143
+    ↓
+node-00 (vn-2)
+
+05118793
+    ↓
+node-02 (vn-1)
+
+...
+(7 more virtual nodes)
+
+=================================================
+```
+
+Positions are 256-bit integers, so they are scaled into a fixed-width
+8-digit label that preserves ordering. Golden files for the rendered output
+live in `tests/golden/`; regenerate with
+`uv run python scripts/render_ring_golden.py`.
+
 ## Configuration
 
 All configuration is read from `CRAWLER_*` environment variables through a
@@ -93,9 +134,12 @@ src/crawler/
     http/          ''
     scheduling/    ''
     messaging/     ''
-  presentation/    CLI and status surfaces
+  presentation/
+    cli/           `crawler` console script
+    status/        RingVisualizer — ASCII ring rendering
   bootstrap/       composition root (the only wiring location)
-tests/             config, value objects, models, errors, hash ring, ownership
+tests/             config, value objects, models, errors, hash ring,
+                   ownership, visualization (+ golden/ fixtures)
 docs/              architecture documentation
-scripts/           quality-gate runners and the hash-ring benchmark
+scripts/           quality-gate runners, hash-ring benchmark, golden renderer
 ```
