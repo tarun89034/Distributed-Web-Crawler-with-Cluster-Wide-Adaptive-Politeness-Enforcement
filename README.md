@@ -3,12 +3,29 @@
 A horizontally scalable web crawler coordinated through Redis, consistent
 hashing, and per-domain rate limiting.
 
-**Status: Milestone 2 — deterministic domain ownership.** On top of the
-layered/hexagonal foundation, the consistent-hash ring is complete: every
-node independently computes the same domain→node assignment, with minimal
-reassignment when the cluster changes size. No fetching, persistence, or
-failure detection yet. See [docs/Architecture.md](docs/Architecture.md) for
-the design.
+**Status: Milestone 3 — Redis coordination layer.** On top of the
+layered/hexagonal foundation and the consistent-hash ring, Redis now stores
+the coordination state nodes must share: cluster membership, TTL'd
+heartbeats, and per-domain rate state. Ownership is still computed locally
+and never read from Redis. No fetching, failure detection, or frontier
+persistence yet. See [docs/Architecture.md](docs/Architecture.md) for the
+design.
+
+## What Redis does and does not do
+
+Redis is a coordination store, not a decision-maker. It holds three keys:
+
+| Key | Holds |
+|---|---|
+| `ring:nodes` | Cluster membership — the set of node identifiers |
+| `heartbeat:{node_id}` | Latest liveness signal, with a configurable TTL |
+| `domain_rate:{domain}` | Per-domain token-bucket state |
+
+It stores **facts that must be shared** and never **conclusions that can be
+derived**. Who is in the cluster is a fact; who owns `example.com` is a
+conclusion, computed locally from that membership by the hash ring. So
+`owner_for()` performs no Redis call at all — resolution is ~2 µs of local
+arithmetic on the hot path, and it keeps working through a Redis outage.
 
 ## Why consistent hashing (and why not modulo)
 
@@ -57,6 +74,32 @@ Benchmark the hash ring (10k domains across 3/6/12 nodes):
 
 ```sh
 uv run python scripts/benchmark_hashring.py
+```
+
+Benchmark Redis coordination latency (heartbeat write/read, ring load):
+
+```sh
+CRAWLER_REDIS_HOST=localhost uv run python scripts/benchmark_redis.py
+```
+
+## Testing against Redis
+
+Repository tests run against a real Redis implementation, never a mock. The
+backend is selected automatically, in descending order of fidelity, and
+printed in the pytest header:
+
+1. `CRAWLER_TEST_REDIS_URL` — an already-running server, used as given.
+2. **Testcontainers** — a throwaway `redis:7-alpine`, when a Docker daemon is
+   reachable.
+3. **fakeredis** — an in-process implementation of the Redis command set,
+   including expiry, for machines with neither.
+
+The same test bodies run against whichever is selected, so TTL expiry,
+`SCAN` paging, and transaction semantics are exercised either way. Point the
+suite at a real server to be certain:
+
+```sh
+CRAWLER_TEST_REDIS_URL=redis://localhost:6379/0 uv run pytest
 ```
 
 ## Inspecting the ring
@@ -113,6 +156,11 @@ development. Key variables:
 | `CRAWLER_REDIS_HOST` / `CRAWLER_REDIS_PORT` | `localhost` / `6379` | Coordination backend |
 | `CRAWLER_HEARTBEAT_INTERVAL_SECONDS` | `5.0` | Heartbeat emission period |
 | `CRAWLER_HEARTBEAT_LIVENESS_TIMEOUT_SECONDS` | `15.0` | Silence before a node is declared dead |
+| `CRAWLER_HEARTBEAT_TTL_SECONDS` | `30.0` | Expiry on each stored heartbeat |
+| `CRAWLER_REDIS_MAX_CONNECTIONS` | `32` | Connection-pool ceiling |
+| `CRAWLER_REDIS_MAX_RETRY_ATTEMPTS` | `3` | Attempts per transient failure |
+| `CRAWLER_REDIS_RETRY_BASE_DELAY_SECONDS` | `0.05` | First backoff delay; doubles per retry |
+| `CRAWLER_REDIS_RETRY_MAX_DELAY_SECONDS` | `1.0` | Backoff ceiling |
 | `CRAWLER_BLOOM_EXPECTED_ITEMS` | `10000000` | Bloom filter sizing |
 | `CRAWLER_HASH_RING_VIRTUAL_NODES` | `128` | Ring positions per physical node |
 | `CRAWLER_RATE_DEFAULT_RPS` | `1.0` | Default per-domain request rate |
@@ -130,8 +178,9 @@ src/crawler/
   application/     services + use cases (constructor-injected skeletons)
   infrastructure/  adapters for the ports
     hashing/       consistent hash ring, hash functions, ownership resolver
-    persistence/   filled in by later milestones
-    http/          ''
+    persistence/   Redis adapters: membership, heartbeats, rate state,
+                   connection pool, retry, JSON serialization
+    http/          filled in by later milestones
     scheduling/    ''
     messaging/     ''
   presentation/

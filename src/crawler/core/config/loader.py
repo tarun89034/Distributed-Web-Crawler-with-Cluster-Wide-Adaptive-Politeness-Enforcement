@@ -60,6 +60,7 @@ class ConfigLoader:
             liveness_timeout_seconds=self._get(
                 "CRAWLER_HEARTBEAT_LIVENESS_TIMEOUT_SECONDS", 15.0, float
             ),
+            ttl_seconds=self._get("CRAWLER_HEARTBEAT_TTL_SECONDS", 30.0, float),
         )
 
     def _load_redis(self) -> RedisConfig:
@@ -71,6 +72,12 @@ class ConfigLoader:
             connection_timeout_seconds=self._get(
                 "CRAWLER_REDIS_CONNECTION_TIMEOUT_SECONDS", 5.0, float
             ),
+            max_connections=self._get("CRAWLER_REDIS_MAX_CONNECTIONS", 32, int),
+            max_retry_attempts=self._get("CRAWLER_REDIS_MAX_RETRY_ATTEMPTS", 3, int),
+            retry_base_delay_seconds=self._get(
+                "CRAWLER_REDIS_RETRY_BASE_DELAY_SECONDS", 0.05, float
+            ),
+            retry_max_delay_seconds=self._get("CRAWLER_REDIS_RETRY_MAX_DELAY_SECONDS", 1.0, float),
         )
 
     def _load_bloom_filter(self) -> BloomFilterConfig:

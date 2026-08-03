@@ -71,10 +71,14 @@ class HeartbeatConfig:
         interval_seconds: How often each node emits a heartbeat.
         liveness_timeout_seconds: Silence duration after which a node is
             declared dead; must exceed the interval.
+        ttl_seconds: Expiry applied to each stored heartbeat entry. Must
+            exceed the interval so a live node's entry never lapses between
+            beats; a dead node's entry disappears on its own.
     """
 
     interval_seconds: float
     liveness_timeout_seconds: float
+    ttl_seconds: float
 
     def __post_init__(self) -> None:
         _require(
@@ -85,6 +89,11 @@ class HeartbeatConfig:
             self.liveness_timeout_seconds > self.interval_seconds,
             "liveness_timeout_seconds must exceed interval_seconds "
             f"({self.liveness_timeout_seconds} <= {self.interval_seconds})",
+        )
+        _require(
+            self.ttl_seconds > self.interval_seconds,
+            "heartbeat ttl_seconds must exceed interval_seconds, or entries expire "
+            f"between beats ({self.ttl_seconds} <= {self.interval_seconds})",
         )
 
 
@@ -97,7 +106,14 @@ class RedisConfig:
         port: Redis server port.
         db: Redis logical database index.
         password: Optional authentication secret.
-        connection_timeout_seconds: Timeout for establishing a connection.
+        connection_timeout_seconds: Timeout for establishing a connection and
+            for individual command round trips.
+        max_connections: Upper bound on the shared connection pool.
+        max_retry_attempts: Total attempts for a transient failure, including
+            the first. ``1`` disables retrying.
+        retry_base_delay_seconds: Delay before the first retry; doubles on
+            each subsequent attempt.
+        retry_max_delay_seconds: Ceiling applied to the backoff delay.
     """
 
     host: str
@@ -105,11 +121,32 @@ class RedisConfig:
     db: int
     password: str | None
     connection_timeout_seconds: float
+    max_connections: int
+    max_retry_attempts: int
+    retry_base_delay_seconds: float
+    retry_max_delay_seconds: float
 
     def __post_init__(self) -> None:
         _require(bool(self.host), "redis host must not be empty")
         _require(1 <= self.port <= 65535, f"redis port must be in 1..65535, got {self.port}")
         _require(self.db >= 0, f"redis db must be >= 0, got {self.db}")
+        _require(
+            self.max_connections >= 1,
+            f"redis max_connections must be >= 1, got {self.max_connections}",
+        )
+        _require(
+            self.max_retry_attempts >= 1,
+            f"redis max_retry_attempts must be >= 1, got {self.max_retry_attempts}",
+        )
+        _require(
+            self.retry_base_delay_seconds > 0,
+            f"redis retry_base_delay_seconds must be > 0, got {self.retry_base_delay_seconds}",
+        )
+        _require(
+            self.retry_max_delay_seconds >= self.retry_base_delay_seconds,
+            "redis retry_max_delay_seconds must be >= retry_base_delay_seconds "
+            f"({self.retry_max_delay_seconds} < {self.retry_base_delay_seconds})",
+        )
         _require(
             self.connection_timeout_seconds > 0,
             f"redis connection_timeout_seconds must be > 0, got {self.connection_timeout_seconds}",

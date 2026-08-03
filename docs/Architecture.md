@@ -270,6 +270,127 @@ ring.
 - **No replication factor** — each domain has exactly one owner. Ownership
   hand-off during node failure is the heartbeat milestone's concern.
 
+## The Redis coordination layer
+
+Redis is a **coordination store**, not a database of record and not a
+decision-maker. It holds exactly three things:
+
+| Key | Holds | Written by |
+|---|---|---|
+| `ring:nodes` | Set of node identifiers — cluster membership | `RedisOwnershipRepository` |
+| `heartbeat:{node_id}` | Latest liveness signal, with a TTL | `RedisHeartbeatRepository` |
+| `domain_rate:{domain}` | Token-bucket state, no TTL | `RedisRateRepository` |
+
+Frontier and Bloom storage are deliberately absent; they arrive with their
+own milestones.
+
+### Why Redis stores coordination state only
+
+The distinction that matters is between **facts that must be shared** and
+**conclusions that can be derived**. Only facts go in Redis:
+
+- *Who is in the cluster* cannot be derived — a node only knows its peers if
+  someone tells it. That is a fact, so it is stored.
+- *Who is alive* cannot be derived — liveness is observed, not computed. Fact,
+  stored.
+- *How many tokens a domain has left* accumulates across nodes and restarts.
+  Fact, stored.
+- *Who owns `example.com`* is a pure function of membership. **Conclusion,
+  never stored.**
+
+Storing a derived conclusion creates a second source of truth that can
+disagree with the computation, and then something has to reconcile them.
+Keeping Redis to facts means there is nothing to reconcile.
+
+### Why ownership is still computed locally
+
+Given identical membership, every node builds an identical
+`ConsistentHashRing` and reaches the same answer independently. Writing a
+`domain → node` table into Redis would buy nothing and cost plenty:
+
+1. **It cannot be more correct than the computation.** The table would be
+   generated *from* the ring. Any disagreement is a bug in the table.
+2. **It would need invalidating on every membership change.** A single node
+   joining changes ~1/N of assignments; a stored table means rewriting them,
+   transactionally, while other nodes read it. The computation just... changes.
+3. **It would turn a microsecond into a millisecond.** Resolution is ~2 µs of
+   local arithmetic (see the consistent-hashing section). A Redis round trip
+   is three orders of magnitude slower.
+4. **It would make ownership unavailable when Redis is.** Nodes can keep
+   crawling their existing domains through a Redis outage, because the ring
+   they hold in memory still answers every ownership question.
+
+So `OwnershipService.owner_for()` touches no repository at all — its
+dependency list has a ring and a resolver, and no store.
+
+### Why the request hot path never touches Redis
+
+Per fetched URL the crawler asks "is this domain mine?". At crawl rates that
+question is asked constantly, so its cost sets the ceiling on throughput:
+
+| | Cost | On the hot path? |
+|---|---|---|
+| `get_owner(domain)` | ~2 µs, local binary search | **Yes** |
+| Membership read | Redis round trip | No — on join/leave only |
+| Heartbeat publish | Redis round trip | No — on a timer |
+| Rate state read/write | Redis round trip | No — per fetch decision, later milestone |
+
+Redis is touched when *membership changes* or on a *timer*, both of which are
+rare and off the per-URL path. This is what makes ownership resolution
+survive a coordination-store outage rather than stall on it.
+
+### Adapter design
+
+- **Async throughout.** Every repository method is `async`, using redis-py's
+  asyncio client. There is no synchronous Redis call anywhere; a blocking one
+  would stall the event loop that the whole crawler runs on.
+- **Errors are translated at the boundary.** `redis.exceptions.*` never
+  escapes `infrastructure/persistence`. Everything surfaces as
+  `PersistenceError`, with the client exception chained as `__cause__`. That
+  is what lets the repository ports actually be swappable — application code
+  cannot accidentally depend on Redis-shaped failures.
+- **Retries are bounded and selective.** Only transient failures (connection
+  reset, timeout, `BUSY loading`) are retried, with exponential backoff
+  capped at a ceiling and full jitter so a cluster that lost Redis together
+  does not retry in lockstep on recovery. `AuthenticationError` subclasses
+  `ConnectionError` but is explicitly excluded: retrying a wrong password
+  only delays the error.
+- **Liveness is expressed as key existence, not timestamp comparison.**
+  Heartbeats carry a TTL, so a node that stops publishing disappears without
+  a reaper process — and without comparing clocks across machines, which is
+  the usual source of liveness bugs.
+- **`SCAN`, never `KEYS`.** Enumerating heartbeats uses a cursor so no single
+  call blocks the server across the whole keyspace.
+- **One pool, owned by an object.** `RedisConnectionProvider` holds the pool;
+  the composition root creates it and `aclose()` releases it. No module-level
+  client, no global state — two providers can coexist, which is exactly what
+  the tests rely on.
+- **Rate state carries no TTL.** Expiring a token bucket would silently
+  restore a full burst allowance and quietly break politeness.
+
+### Serialization
+
+Payloads are JSON, never pickle: stored bytes are read by every node,
+inspected with `redis-cli` during incidents, and must not be able to execute
+code on load. Codecs live in `infrastructure/persistence/serialization.py` —
+core models have no `to_json`/`from_json` and remain unaware they are stored
+at all.
+
+Every payload carries a schema version, and readers reject versions they do
+not recognise rather than misreading a future format. Timestamps must be
+timezone-aware to be encoded: a naive datetime is ambiguous once two nodes
+sit in different zones, so the storage boundary is where that convention is
+enforced rather than hoped for.
+
+### Known constraint: virtual-node count is not shared
+
+Only membership is stored, and the ring is membership *plus* the
+virtual-node count. That count is deployment configuration
+(`CRAWLER_HASH_RING_VIRTUAL_NODES`), so nodes configured differently would
+build different rings from identical membership and disagree about ownership.
+The PRD fixes the keyspace at `ring:nodes`, so the value is not published;
+keeping it uniform across a deployment is an operational requirement.
+
 ## Errors
 
 All deliberate failures derive from `CrawlerError`, so process boundaries
@@ -294,7 +415,8 @@ Each subsequent milestone fills in a hole that already has a shape:
 
 | Milestone | Lands in | Implements port(s) | Core changes needed |
 |---|---|---|---|
-| Redis persistence | `infrastructure/persistence` | all repositories | none |
+| ~~Redis coordination~~ ✅ | `infrastructure/persistence` | `RingMembershipRepository`, `HeartbeatRepository`, `RateRepository` | port vocabulary aligned; `HashRingConfig`/`RedisConfig` extended |
+| Frontier + Bloom persistence | `infrastructure/persistence` | `FrontierRepository`, `BloomRepository` | none |
 | ~~Consistent hashing~~ ✅ | `infrastructure/hashing` | `HashRing`, `OwnershipResolver` | ports refined, `VirtualNode`/`RingSnapshot` models added |
 | Heartbeats & membership | `application` + `infrastructure` | uses `HeartbeatRepository` | none |
 | Bloom filter | `infrastructure/persistence` | `BloomRepository` | none |

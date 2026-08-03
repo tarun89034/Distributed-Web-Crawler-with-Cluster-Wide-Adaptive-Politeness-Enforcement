@@ -4,9 +4,10 @@ version = "0.1.0"
 description = "A distributed web crawler built on asyncio, Redis coordination, and consistent hashing."
 readme = "README.md"
 requires-python = ">=3.13"
-# Milestone 1 is pure architecture: the foundation deliberately has zero
-# runtime dependencies. Redis / HTTP clients arrive with their adapters.
-dependencies = []
+dependencies = [
+    # Coordination store client; only the asyncio interface is used.
+    "redis>=5.2",
+]
 
 [project.scripts]
 crawler = "crawler.presentation.cli.main:main"
@@ -20,10 +21,15 @@ packages = ["src/crawler"]
 
 [dependency-groups]
 dev = [
+    # In-process Redis implementation, used when neither a real server nor a
+    # Docker daemon is available. Not a mock: it implements command semantics
+    # including expiry.
+    "fakeredis>=2.26",
     "mypy>=1.14",
     "pytest>=8.3",
     "pytest-asyncio>=0.25",
     "ruff>=0.9",
+    "testcontainers>=4.9",
 ]
 
 [tool.ruff]
@@ -62,6 +68,11 @@ strict = true
 warn_unreachable = true
 mypy_path = "src"
 files = ["src", "tests", "scripts"]
+
+[[tool.mypy.overrides]]
+# Test-only backends that ship no type information.
+module = ["docker.*", "testcontainers.*", "fakeredis.*"]
+ignore_missing_imports = true
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

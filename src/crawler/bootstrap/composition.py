@@ -2,10 +2,11 @@
 
 Dependency injection in this project is plain constructor injection — no
 container library, no service locator. All wiring decisions live here and
-nowhere else: as adapter implementations arrive in later milestones, this is
-the only module that will instantiate them and hand them to the application
-services.
+nowhere else: this is the only module that instantiates adapters and hands
+them to the application services.
 """
+
+from typing import final
 
 from crawler.application.services import OwnershipService
 from crawler.core.config import (
@@ -14,16 +15,46 @@ from crawler.core.config import (
     ConfigSource,
     EnvironmentConfigSource,
 )
+from crawler.core.interfaces import (
+    ConfigurationProvider,
+    HeartbeatRepository,
+    RateRepository,
+    RingMembershipRepository,
+)
 from crawler.core.logging import configure_logging
 from crawler.infrastructure.hashing import ConsistentHashRing, HashRingOwnershipResolver
+from crawler.infrastructure.persistence import (
+    RedisConnectionProvider,
+    RedisHeartbeatRepository,
+    RedisOwnershipRepository,
+    RedisRateRepository,
+    RetryPolicy,
+)
 
 
+@final
 class CompositionRoot:
     """Holds the assembled object graph for one application instance.
 
-    Objects are constructed eagerly so that wiring errors surface at startup
-    rather than on first use.
+    Pure objects — the ring, resolver, and ownership service — are built
+    eagerly, so wiring mistakes surface at startup. Redis-backed objects are
+    built on first access instead: creating a pool is a resource acquisition,
+    and a process that never reaches the store (``crawler check-config``, for
+    one) should not open one. Once created they are cached, so there is
+    exactly one pool per root.
     """
+
+    __slots__ = (
+        "_config",
+        "_hash_ring",
+        "_heartbeat_repository",
+        "_ownership_resolver",
+        "_ownership_service",
+        "_rate_repository",
+        "_redis",
+        "_retry_policy",
+        "_ring_membership_repository",
+    )
 
     def __init__(self, config: ApplicationConfig) -> None:
         self._config = config
@@ -34,6 +65,12 @@ class CompositionRoot:
         )
         self._ownership_resolver = HashRingOwnershipResolver(self._hash_ring)
         self._ownership_service = OwnershipService(self._hash_ring, self._ownership_resolver)
+        self._retry_policy = RetryPolicy.from_config(config.redis)
+
+        self._redis: RedisConnectionProvider | None = None
+        self._heartbeat_repository: RedisHeartbeatRepository | None = None
+        self._rate_repository: RedisRateRepository | None = None
+        self._ring_membership_repository: RedisOwnershipRepository | None = None
 
     @property
     def config(self) -> ApplicationConfig:
@@ -55,13 +92,82 @@ class CompositionRoot:
         """Application service for membership and ownership operations."""
         return self._ownership_service
 
+    @property
+    def retry_policy(self) -> RetryPolicy:
+        """Backoff bounds applied to transient Redis failures."""
+        return self._retry_policy
 
-def build_composition_root(source: ConfigSource | None = None) -> CompositionRoot:
+    @property
+    def redis(self) -> RedisConnectionProvider:
+        """The Redis connection provider, created on first access."""
+        if self._redis is None:
+            self._redis = RedisConnectionProvider.from_config(self._config.redis)
+        return self._redis
+
+    # The repository properties are annotated with their *ports*, not their
+    # concrete types: everything above infrastructure consumes them through
+    # the Protocol, and this is where that is enforced.
+
+    @property
+    def heartbeat_repository(self) -> HeartbeatRepository:
+        """Liveness-signal storage."""
+        if self._heartbeat_repository is None:
+            self._heartbeat_repository = RedisHeartbeatRepository(
+                self.redis,
+                self._retry_policy,
+                ttl_seconds=self._config.heartbeat.ttl_seconds,
+            )
+        return self._heartbeat_repository
+
+    @property
+    def rate_repository(self) -> RateRepository:
+        """Per-domain token-bucket storage."""
+        if self._rate_repository is None:
+            self._rate_repository = RedisRateRepository(self.redis, self._retry_policy)
+        return self._rate_repository
+
+    @property
+    def ring_membership_repository(self) -> RingMembershipRepository:
+        """Cluster-membership storage."""
+        if self._ring_membership_repository is None:
+            self._ring_membership_repository = RedisOwnershipRepository(
+                self.redis, self._retry_policy
+            )
+        return self._ring_membership_repository
+
+    async def health_check(self) -> bool:
+        """Return whether the coordination store is reachable."""
+        return await self.redis.health_check()
+
+    async def aclose(self) -> None:
+        """Release every resource the root owns.
+
+        Idempotent, and a no-op when Redis was never reached.
+        """
+        if self._redis is not None:
+            await self._redis.aclose()
+
+    async def __aenter__(self) -> "CompositionRoot":
+        return self
+
+    async def __aexit__(self, *_: object) -> None:
+        await self.aclose()
+
+
+def build_composition_root(
+    source: ConfigSource | None = None,
+    *,
+    provider: ConfigurationProvider | None = None,
+) -> CompositionRoot:
     """Bootstrap the application: load configuration and configure logging.
 
     Args:
-        source: Raw configuration source; defaults to process environment
-            variables. Tests inject a ``MappingConfigSource`` here.
+        source: Raw configuration source, used to build the default
+            :class:`ConfigLoader`. Defaults to process environment variables.
+            Ignored when ``provider`` is given.
+        provider: A ready :class:`ConfigurationProvider`. Supplying one
+            replaces environment loading wholesale — for a file-backed or
+            secret-store-backed provider, say.
 
     Returns:
         A ready :class:`CompositionRoot`.
@@ -69,7 +175,11 @@ def build_composition_root(source: ConfigSource | None = None) -> CompositionRoo
     Raises:
         ConfigurationError: If configuration is missing or invalid.
     """
-    loader = ConfigLoader(source if source is not None else EnvironmentConfigSource())
-    config = loader.load()
+    configuration: ConfigurationProvider = (
+        provider
+        if provider is not None
+        else ConfigLoader(source if source is not None else EnvironmentConfigSource())
+    )
+    config = configuration.load()
     configure_logging(config.logging)
     return CompositionRoot(config)

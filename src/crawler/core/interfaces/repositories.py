@@ -6,7 +6,7 @@ deployment) behind async protocols. Adapters raise
 subclass) on storage failures.
 """
 
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 from typing import Protocol
 
 from crawler.core.models import Heartbeat, Ownership, QueueEntry, RateState
@@ -33,19 +33,52 @@ class OwnershipRepository(Protocol):
         ...
 
 
-class HeartbeatRepository(Protocol):
-    """Stores node liveness signals."""
+class RingMembershipRepository(Protocol):
+    """Stores which nodes are currently members of the cluster.
 
-    async def record(self, heartbeat: Heartbeat) -> None:
+    This is the *only* ring state that is shared. Domain assignments are
+    never stored: every node rebuilds an identical ring from this membership
+    and computes ownership locally.
+    """
+
+    async def add_node(self, node_id: NodeID) -> None:
+        """Record ``node_id`` as a cluster member. Idempotent."""
+        ...
+
+    async def remove_node(self, node_id: NodeID) -> None:
+        """Drop ``node_id`` from the membership set. Idempotent."""
+        ...
+
+    async def list_nodes(self) -> Sequence[NodeID]:
+        """Return every member, ordered by identifier."""
+        ...
+
+    async def replace_nodes(self, node_ids: Iterable[NodeID]) -> None:
+        """Atomically replace the membership set with ``node_ids``."""
+        ...
+
+
+class HeartbeatRepository(Protocol):
+    """Stores node liveness signals.
+
+    Entries are expected to expire on their own, so a node that stops
+    publishing disappears without anyone deleting it.
+    """
+
+    async def publish_heartbeat(self, heartbeat: Heartbeat) -> None:
         """Persist ``heartbeat`` as the latest signal from its node."""
         ...
 
-    async def latest(self, node_id: NodeID) -> Heartbeat | None:
-        """Return the most recent heartbeat from ``node_id``, if any."""
+    async def load_heartbeat(self, node_id: NodeID) -> Heartbeat | None:
+        """Return the most recent heartbeat from ``node_id``, if unexpired."""
+        ...
+
+    async def delete_heartbeat(self, node_id: NodeID) -> None:
+        """Remove ``node_id``'s heartbeat entry. Idempotent."""
         ...
 
     async def latest_for_all(self) -> Sequence[Heartbeat]:
-        """Return the most recent heartbeat of every known node."""
+        """Return the most recent heartbeat of every node still present."""
         ...
 
 
@@ -68,12 +101,16 @@ class FrontierRepository(Protocol):
 class RateRepository(Protocol):
     """Stores per-domain token-bucket state."""
 
-    async def get(self, domain: DomainName) -> RateState | None:
+    async def save(self, state: RateState) -> None:
+        """Persist ``state`` for its domain."""
+        ...
+
+    async def load(self, domain: DomainName) -> RateState | None:
         """Return the rate state for ``domain``, if one has been recorded."""
         ...
 
-    async def save(self, state: RateState) -> None:
-        """Persist ``state`` for its domain."""
+    async def delete(self, domain: DomainName) -> None:
+        """Remove the rate state for ``domain``. Idempotent."""
         ...
 
 

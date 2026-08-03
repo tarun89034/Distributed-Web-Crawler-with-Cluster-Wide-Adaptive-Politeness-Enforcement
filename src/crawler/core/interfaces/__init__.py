@@ -21,6 +21,7 @@ from crawler.core.interfaces.repositories import (
     HeartbeatRepository,
     OwnershipRepository,
     RateRepository,
+    RingMembershipRepository,
 )
 
 __all__ = [
@@ -34,6 +35,7 @@ __all__ = [
     "OwnershipResolver",
     "Parser",
     "RateRepository",
+    "RingMembershipRepository",
     "Scheduler",
     "StatusReporter",
 ]
