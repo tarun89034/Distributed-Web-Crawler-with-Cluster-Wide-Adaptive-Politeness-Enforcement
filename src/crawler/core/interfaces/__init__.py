@@ -1,0 +1,33 @@
+"""Ports of the hexagonal architecture.
+
+Every boundary the crawler crosses — persistence, networking, hashing,
+scheduling, reporting, configuration — is expressed here as a
+``typing.Protocol``. The core and application layers depend only on these
+protocols; concrete adapters live in ``crawler.infrastructure`` and are
+wired in at the composition root. No implementations exist in this package.
+"""
+
+from crawler.core.interfaces.configuration import ConfigurationProvider
+from crawler.core.interfaces.coordination import HashRing, Scheduler, StatusReporter
+from crawler.core.interfaces.crawling import Fetcher, Parser
+from crawler.core.interfaces.repositories import (
+    BloomRepository,
+    FrontierRepository,
+    HeartbeatRepository,
+    OwnershipRepository,
+    RateRepository,
+)
+
+__all__ = [
+    "BloomRepository",
+    "ConfigurationProvider",
+    "Fetcher",
+    "FrontierRepository",
+    "HashRing",
+    "HeartbeatRepository",
+    "OwnershipRepository",
+    "Parser",
+    "RateRepository",
+    "Scheduler",
+    "StatusReporter",
+]

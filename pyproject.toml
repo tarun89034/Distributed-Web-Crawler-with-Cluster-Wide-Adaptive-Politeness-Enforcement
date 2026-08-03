@@ -1,0 +1,70 @@
+[project]
+name = "distributed-web-crawler"
+version = "0.1.0"
+description = "A distributed web crawler built on asyncio, Redis coordination, and consistent hashing."
+readme = "README.md"
+requires-python = ">=3.13"
+# Milestone 1 is pure architecture: the foundation deliberately has zero
+# runtime dependencies. Redis / HTTP clients arrive with their adapters.
+dependencies = []
+
+[project.scripts]
+crawler = "crawler.presentation.cli.main:main"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/crawler"]
+
+[dependency-groups]
+dev = [
+    "mypy>=1.14",
+    "pytest>=8.3",
+    "pytest-asyncio>=0.25",
+    "ruff>=0.9",
+]
+
+[tool.ruff]
+target-version = "py313"
+line-length = 100
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+select = [
+    "B",   # flake8-bugbear
+    "C4",  # comprehensions
+    "D",   # pydocstyle — every public symbol documented
+    "E",   # pycodestyle errors
+    "F",   # pyflakes
+    "I",   # isort
+    "N",   # pep8-naming
+    "RUF", # ruff-specific
+    "SIM", # simplify
+    "UP",  # pyupgrade — enforces modern syntax
+    "W",   # pycodestyle warnings
+]
+ignore = [
+    "D105", # docstrings on magic methods add noise, not information
+    "D107", # __init__ is documented at class level
+]
+
+[tool.ruff.lint.pydocstyle]
+convention = "google"
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**" = ["D"]
+
+[tool.mypy]
+python_version = "3.13"
+strict = true
+warn_unreachable = true
+mypy_path = "src"
+files = ["src", "tests"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q --strict-markers"
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"

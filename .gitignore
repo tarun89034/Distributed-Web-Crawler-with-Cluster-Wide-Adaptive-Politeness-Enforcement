@@ -1,0 +1,21 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+dist/
+build/
+
+# Environments
+.venv/
+
+# Tooling caches
+.mypy_cache/
+.ruff_cache/
+.pytest_cache/
+
+# uv — note: uv.lock is committed on purpose, do not add it here.
+
+# Editors
+.idea/
+.vscode/
+*.swp

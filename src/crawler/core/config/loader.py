@@ -1,0 +1,109 @@
+"""Typed configuration loading.
+
+:class:`ConfigLoader` maps ``CRAWLER_*`` keys from a :class:`ConfigSource`
+onto the immutable schema dataclasses, applying defaults and converting types.
+Parse failures and invariant violations both surface as
+:class:`~crawler.core.exceptions.ConfigurationError`.
+"""
+
+from collections.abc import Callable
+
+from crawler.core.config.schema import (
+    ApplicationConfig,
+    BloomFilterConfig,
+    CrawlerConfig,
+    HeartbeatConfig,
+    LogFormat,
+    LoggingConfig,
+    RateLimiterConfig,
+    RedisConfig,
+)
+from crawler.core.config.source import ConfigSource
+from crawler.core.exceptions import ConfigurationError
+
+
+class ConfigLoader:
+    """Builds a validated :class:`ApplicationConfig` from a raw source.
+
+    Structurally satisfies the ``ConfigurationProvider`` port defined in
+    :mod:`crawler.core.interfaces`.
+    """
+
+    def __init__(self, source: ConfigSource) -> None:
+        self._source = source
+
+    def load(self) -> ApplicationConfig:
+        """Load, convert, and validate every configuration section."""
+        return ApplicationConfig(
+            crawler=self._load_crawler(),
+            heartbeat=self._load_heartbeat(),
+            redis=self._load_redis(),
+            bloom_filter=self._load_bloom_filter(),
+            rate_limiter=self._load_rate_limiter(),
+            logging=self._load_logging(),
+        )
+
+    def _load_crawler(self) -> CrawlerConfig:
+        return CrawlerConfig(
+            node_id=self._get("CRAWLER_NODE_ID", "node-local", str),
+            max_depth=self._get("CRAWLER_MAX_DEPTH", 6, int),
+            max_concurrent_fetches=self._get("CRAWLER_MAX_CONCURRENT_FETCHES", 32, int),
+            user_agent=self._get("CRAWLER_USER_AGENT", "DistributedCrawler/0.1", str),
+            request_timeout_seconds=self._get("CRAWLER_REQUEST_TIMEOUT_SECONDS", 30.0, float),
+        )
+
+    def _load_heartbeat(self) -> HeartbeatConfig:
+        return HeartbeatConfig(
+            interval_seconds=self._get("CRAWLER_HEARTBEAT_INTERVAL_SECONDS", 5.0, float),
+            liveness_timeout_seconds=self._get(
+                "CRAWLER_HEARTBEAT_LIVENESS_TIMEOUT_SECONDS", 15.0, float
+            ),
+        )
+
+    def _load_redis(self) -> RedisConfig:
+        return RedisConfig(
+            host=self._get("CRAWLER_REDIS_HOST", "localhost", str),
+            port=self._get("CRAWLER_REDIS_PORT", 6379, int),
+            db=self._get("CRAWLER_REDIS_DB", 0, int),
+            password=self._source.get("CRAWLER_REDIS_PASSWORD"),
+            connection_timeout_seconds=self._get(
+                "CRAWLER_REDIS_CONNECTION_TIMEOUT_SECONDS", 5.0, float
+            ),
+        )
+
+    def _load_bloom_filter(self) -> BloomFilterConfig:
+        return BloomFilterConfig(
+            key=self._get("CRAWLER_BLOOM_KEY", "crawler:seen-urls", str),
+            expected_items=self._get("CRAWLER_BLOOM_EXPECTED_ITEMS", 10_000_000, int),
+            false_positive_rate=self._get("CRAWLER_BLOOM_FALSE_POSITIVE_RATE", 0.001, float),
+        )
+
+    def _load_rate_limiter(self) -> RateLimiterConfig:
+        return RateLimiterConfig(
+            default_requests_per_second=self._get("CRAWLER_RATE_DEFAULT_RPS", 1.0, float),
+            burst_capacity=self._get("CRAWLER_RATE_BURST_CAPACITY", 5, int),
+        )
+
+    def _load_logging(self) -> LoggingConfig:
+        return LoggingConfig(
+            level=self._get("CRAWLER_LOG_LEVEL", "INFO", str).upper(),
+            format=self._get("CRAWLER_LOG_FORMAT", LogFormat.JSON, _parse_log_format),
+        )
+
+    def _get[T](self, key: str, default: T, parse: Callable[[str], T]) -> T:
+        """Return the parsed value for ``key``, or ``default`` when unset.
+
+        Raises:
+            ConfigurationError: If the raw value cannot be parsed.
+        """
+        raw = self._source.get(key)
+        if raw is None:
+            return default
+        try:
+            return parse(raw)
+        except ValueError as exc:
+            raise ConfigurationError(f"invalid value for {key}: {raw!r} ({exc})") from exc
+
+
+def _parse_log_format(raw: str) -> LogFormat:
+    return LogFormat(raw.lower())

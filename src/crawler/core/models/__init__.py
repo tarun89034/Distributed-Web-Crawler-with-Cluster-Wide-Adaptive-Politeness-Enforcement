@@ -1,0 +1,23 @@
+"""Immutable domain models.
+
+Models are pure data: frozen, keyword-only dataclasses composed of value
+objects and primitives. They carry no behaviour — business rules live in the
+application services (later milestones). All timestamps are timezone-aware
+UTC ``datetime`` values by convention.
+"""
+
+from crawler.core.models.fetch import FetchResult
+from crawler.core.models.frontier import QueueEntry
+from crawler.core.models.heartbeat import Heartbeat
+from crawler.core.models.node import NodeInfo
+from crawler.core.models.ownership import Ownership
+from crawler.core.models.rate import RateState
+
+__all__ = [
+    "FetchResult",
+    "Heartbeat",
+    "NodeInfo",
+    "Ownership",
+    "QueueEntry",
+    "RateState",
+]

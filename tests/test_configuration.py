@@ -1,0 +1,105 @@
+"""Tests for configuration loading, defaults, validation, and immutability."""
+
+import dataclasses
+
+import pytest
+
+from crawler.core.config import (
+    ApplicationConfig,
+    ConfigLoader,
+    LogFormat,
+    MappingConfigSource,
+)
+from crawler.core.exceptions import ConfigurationError, CrawlerError
+
+
+def load(values: dict[str, str]) -> ApplicationConfig:
+    return ConfigLoader(MappingConfigSource(values)).load()
+
+
+class TestDefaults:
+    def test_loads_with_empty_source(self) -> None:
+        config = load({})
+        assert config.crawler.node_id == "node-local"
+        assert config.crawler.max_depth == 6
+        assert config.redis.host == "localhost"
+        assert config.redis.port == 6379
+        assert config.redis.password is None
+        assert config.bloom_filter.false_positive_rate == 0.001
+        assert config.rate_limiter.default_requests_per_second == 1.0
+        assert config.logging.level == "INFO"
+        assert config.logging.format is LogFormat.JSON
+
+    def test_heartbeat_defaults_are_consistent(self) -> None:
+        config = load({})
+        assert config.heartbeat.liveness_timeout_seconds > config.heartbeat.interval_seconds
+
+
+class TestOverrides:
+    def test_typed_overrides_are_applied(self) -> None:
+        config = load(
+            {
+                "CRAWLER_NODE_ID": "node-a",
+                "CRAWLER_MAX_DEPTH": "3",
+                "CRAWLER_REDIS_PORT": "6380",
+                "CRAWLER_REDIS_PASSWORD": "secret",
+                "CRAWLER_HEARTBEAT_INTERVAL_SECONDS": "2.5",
+                "CRAWLER_HEARTBEAT_LIVENESS_TIMEOUT_SECONDS": "10",
+                "CRAWLER_LOG_LEVEL": "debug",
+                "CRAWLER_LOG_FORMAT": "text",
+            }
+        )
+        assert config.crawler.node_id == "node-a"
+        assert config.crawler.max_depth == 3
+        assert config.redis.port == 6380
+        assert config.redis.password == "secret"
+        assert config.heartbeat.interval_seconds == 2.5
+        assert config.logging.level == "DEBUG"
+        assert config.logging.format is LogFormat.TEXT
+
+
+class TestValidation:
+    def test_unparseable_int_raises_with_key_name(self) -> None:
+        with pytest.raises(ConfigurationError, match="CRAWLER_MAX_DEPTH"):
+            load({"CRAWLER_MAX_DEPTH": "not-a-number"})
+
+    def test_port_out_of_range_is_rejected(self) -> None:
+        with pytest.raises(ConfigurationError, match="port"):
+            load({"CRAWLER_REDIS_PORT": "70000"})
+
+    def test_liveness_timeout_must_exceed_interval(self) -> None:
+        with pytest.raises(ConfigurationError, match="liveness"):
+            load(
+                {
+                    "CRAWLER_HEARTBEAT_INTERVAL_SECONDS": "10",
+                    "CRAWLER_HEARTBEAT_LIVENESS_TIMEOUT_SECONDS": "5",
+                }
+            )
+
+    def test_bloom_false_positive_rate_must_be_a_probability(self) -> None:
+        with pytest.raises(ConfigurationError, match="false_positive_rate"):
+            load({"CRAWLER_BLOOM_FALSE_POSITIVE_RATE": "1.5"})
+
+    def test_unknown_log_level_is_rejected(self) -> None:
+        with pytest.raises(ConfigurationError, match="log level"):
+            load({"CRAWLER_LOG_LEVEL": "verbose"})
+
+    def test_unknown_log_format_is_rejected(self) -> None:
+        with pytest.raises(ConfigurationError, match="CRAWLER_LOG_FORMAT"):
+            load({"CRAWLER_LOG_FORMAT": "xml"})
+
+    def test_configuration_error_is_a_crawler_error(self) -> None:
+        with pytest.raises(CrawlerError):
+            load({"CRAWLER_MAX_DEPTH": "nope"})
+
+
+class TestImmutability:
+    def test_sections_are_frozen(self) -> None:
+        config = load({})
+        with pytest.raises(dataclasses.FrozenInstanceError):
+            config.redis.port = 1234  # type: ignore[misc]
+
+    def test_aggregate_is_frozen(self) -> None:
+        config = load({})
+        with pytest.raises(dataclasses.FrozenInstanceError):
+            config.redis = config.redis  # type: ignore[misc]

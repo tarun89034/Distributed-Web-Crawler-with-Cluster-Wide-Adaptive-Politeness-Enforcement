@@ -1,0 +1,202 @@
+"""Immutable configuration dataclasses.
+
+Each section validates its own invariants in ``__post_init__``, so an
+``ApplicationConfig`` that exists is guaranteed to be internally consistent.
+Values are primitives by design: conversion into domain value objects (for
+example ``NodeID``) happens at the composition root, keeping configuration
+independent of the domain model.
+"""
+
+from dataclasses import dataclass
+from enum import StrEnum
+
+from crawler.core.exceptions import ConfigurationError
+
+_VALID_LOG_LEVELS = frozenset({"DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"})
+
+
+def _require(condition: bool, message: str) -> None:
+    """Raise :class:`ConfigurationError` with ``message`` unless ``condition``."""
+    if not condition:
+        raise ConfigurationError(message)
+
+
+class LogFormat(StrEnum):
+    """Output encoding of log records."""
+
+    JSON = "json"
+    TEXT = "text"
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class CrawlerConfig:
+    """Identity and crawl-behaviour settings for this node.
+
+    Attributes:
+        node_id: Stable identifier of this node within the cluster.
+        max_depth: Maximum link distance from a seed URL.
+        max_concurrent_fetches: Upper bound on simultaneous in-flight fetches.
+        user_agent: User-Agent header presented to crawled sites.
+        request_timeout_seconds: Per-request timeout budget.
+    """
+
+    node_id: str
+    max_depth: int
+    max_concurrent_fetches: int
+    user_agent: str
+    request_timeout_seconds: float
+
+    def __post_init__(self) -> None:
+        _require(bool(self.node_id), "crawler node_id must not be empty")
+        _require(self.max_depth >= 0, f"max_depth must be >= 0, got {self.max_depth}")
+        _require(
+            self.max_concurrent_fetches >= 1,
+            f"max_concurrent_fetches must be >= 1, got {self.max_concurrent_fetches}",
+        )
+        _require(bool(self.user_agent), "user_agent must not be empty")
+        _require(
+            self.request_timeout_seconds > 0,
+            f"request_timeout_seconds must be > 0, got {self.request_timeout_seconds}",
+        )
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class HeartbeatConfig:
+    """Liveness signalling settings.
+
+    Attributes:
+        interval_seconds: How often each node emits a heartbeat.
+        liveness_timeout_seconds: Silence duration after which a node is
+            declared dead; must exceed the interval.
+    """
+
+    interval_seconds: float
+    liveness_timeout_seconds: float
+
+    def __post_init__(self) -> None:
+        _require(
+            self.interval_seconds > 0,
+            f"heartbeat interval_seconds must be > 0, got {self.interval_seconds}",
+        )
+        _require(
+            self.liveness_timeout_seconds > self.interval_seconds,
+            "liveness_timeout_seconds must exceed interval_seconds "
+            f"({self.liveness_timeout_seconds} <= {self.interval_seconds})",
+        )
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class RedisConfig:
+    """Connection settings for the Redis coordination backend.
+
+    Attributes:
+        host: Redis server hostname.
+        port: Redis server port.
+        db: Redis logical database index.
+        password: Optional authentication secret.
+        connection_timeout_seconds: Timeout for establishing a connection.
+    """
+
+    host: str
+    port: int
+    db: int
+    password: str | None
+    connection_timeout_seconds: float
+
+    def __post_init__(self) -> None:
+        _require(bool(self.host), "redis host must not be empty")
+        _require(1 <= self.port <= 65535, f"redis port must be in 1..65535, got {self.port}")
+        _require(self.db >= 0, f"redis db must be >= 0, got {self.db}")
+        _require(
+            self.connection_timeout_seconds > 0,
+            f"redis connection_timeout_seconds must be > 0, got {self.connection_timeout_seconds}",
+        )
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class BloomFilterConfig:
+    """Sizing parameters for the seen-URL Bloom filter.
+
+    Attributes:
+        key: Redis key under which the filter is stored.
+        expected_items: Anticipated number of distinct URLs.
+        false_positive_rate: Acceptable probability of a false positive.
+    """
+
+    key: str
+    expected_items: int
+    false_positive_rate: float
+
+    def __post_init__(self) -> None:
+        _require(bool(self.key), "bloom filter key must not be empty")
+        _require(
+            self.expected_items >= 1,
+            f"bloom expected_items must be >= 1, got {self.expected_items}",
+        )
+        _require(
+            0 < self.false_positive_rate < 1,
+            f"bloom false_positive_rate must be in (0, 1), got {self.false_positive_rate}",
+        )
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class RateLimiterConfig:
+    """Default politeness limits applied per domain.
+
+    Attributes:
+        default_requests_per_second: Steady-state request rate per domain.
+        burst_capacity: Maximum tokens a domain bucket can accumulate.
+    """
+
+    default_requests_per_second: float
+    burst_capacity: int
+
+    def __post_init__(self) -> None:
+        _require(
+            self.default_requests_per_second > 0,
+            f"default_requests_per_second must be > 0, got {self.default_requests_per_second}",
+        )
+        _require(
+            self.burst_capacity >= 1,
+            f"burst_capacity must be >= 1, got {self.burst_capacity}",
+        )
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class LoggingConfig:
+    """Structured-logging settings.
+
+    Attributes:
+        level: Root log level name (``DEBUG`` … ``CRITICAL``).
+        format: Output encoding for log records.
+    """
+
+    level: str
+    format: LogFormat
+
+    def __post_init__(self) -> None:
+        _require(
+            self.level in _VALID_LOG_LEVELS,
+            f"log level must be one of {sorted(_VALID_LOG_LEVELS)}, got {self.level!r}",
+        )
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class ApplicationConfig:
+    """Aggregate of every configuration section the application needs.
+
+    Attributes:
+        crawler: Node identity and crawl behaviour.
+        heartbeat: Liveness signalling settings.
+        redis: Coordination backend connection settings.
+        bloom_filter: Seen-URL filter sizing.
+        rate_limiter: Per-domain politeness defaults.
+        logging: Structured-logging settings.
+    """
+
+    crawler: CrawlerConfig
+    heartbeat: HeartbeatConfig
+    redis: RedisConfig
+    bloom_filter: BloomFilterConfig
+    rate_limiter: RateLimiterConfig
+    logging: LoggingConfig

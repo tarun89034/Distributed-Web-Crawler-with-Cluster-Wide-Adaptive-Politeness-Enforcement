@@ -1,0 +1,50 @@
+"""Exception types raised by first-party crawler code.
+
+Every error the crawler raises deliberately derives from :class:`CrawlerError`,
+so a single ``except CrawlerError`` at a process boundary captures all expected
+failures while genuine bugs (``TypeError``, ``KeyError``, …) still surface.
+"""
+
+
+class CrawlerError(Exception):
+    """Base class for every error raised deliberately by the crawler."""
+
+    def __init__(self, message: str) -> None:
+        super().__init__(message)
+        self.message = message
+
+
+class ConfigurationError(CrawlerError):
+    """Raised when configuration is missing, malformed, or inconsistent."""
+
+
+class ValidationError(CrawlerError):
+    """Raised when a value object rejects an invalid value."""
+
+
+class OwnershipError(CrawlerError):
+    """Raised when a domain-ownership operation cannot be honoured."""
+
+
+class HeartbeatError(CrawlerError):
+    """Raised when heartbeat recording or liveness evaluation fails."""
+
+
+class PersistenceError(CrawlerError):
+    """Raised when a repository adapter fails to read or write state."""
+
+
+class NetworkError(CrawlerError):
+    """Raised when a network operation (fetching, connections) fails."""
+
+
+class HashRingError(CrawlerError):
+    """Raised when the consistent-hash ring cannot answer a query."""
+
+
+class BloomFilterError(CrawlerError):
+    """Raised when the Bloom filter cannot be queried or updated."""
+
+
+class RateLimiterError(CrawlerError):
+    """Raised when per-domain rate limiting cannot be evaluated."""
