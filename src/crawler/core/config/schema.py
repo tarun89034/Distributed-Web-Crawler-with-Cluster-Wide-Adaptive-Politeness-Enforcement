@@ -14,6 +14,9 @@ from crawler.core.exceptions import ConfigurationError
 
 _VALID_LOG_LEVELS = frozenset({"DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"})
 
+# Guards against a typo turning into gigabytes of ring entries.
+_MAX_VIRTUAL_NODES_PER_NODE = 65_536
+
 
 def _require(condition: bool, message: str) -> None:
     """Raise :class:`ConfigurationError` with ``message`` unless ``condition``."""
@@ -140,6 +143,27 @@ class BloomFilterConfig:
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
+class HashRingConfig:
+    """Consistent-hash ring sizing.
+
+    Attributes:
+        virtual_nodes_per_node: Ring positions each physical node occupies.
+            Higher values even out distribution at a linear memory cost; 128
+            keeps per-node load within a few percent of fair for small
+            clusters.
+    """
+
+    virtual_nodes_per_node: int
+
+    def __post_init__(self) -> None:
+        _require(
+            1 <= self.virtual_nodes_per_node <= _MAX_VIRTUAL_NODES_PER_NODE,
+            f"virtual_nodes_per_node must be in 1..{_MAX_VIRTUAL_NODES_PER_NODE}, "
+            f"got {self.virtual_nodes_per_node}",
+        )
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
 class RateLimiterConfig:
     """Default politeness limits applied per domain.
 
@@ -190,6 +214,7 @@ class ApplicationConfig:
         heartbeat: Liveness signalling settings.
         redis: Coordination backend connection settings.
         bloom_filter: Seen-URL filter sizing.
+        hash_ring: Consistent-hash ring sizing.
         rate_limiter: Per-domain politeness defaults.
         logging: Structured-logging settings.
     """
@@ -198,5 +223,6 @@ class ApplicationConfig:
     heartbeat: HeartbeatConfig
     redis: RedisConfig
     bloom_filter: BloomFilterConfig
+    hash_ring: HashRingConfig
     rate_limiter: RateLimiterConfig
     logging: LoggingConfig

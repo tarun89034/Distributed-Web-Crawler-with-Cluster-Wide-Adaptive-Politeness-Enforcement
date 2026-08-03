@@ -12,6 +12,7 @@ from crawler.core.config.schema import (
     ApplicationConfig,
     BloomFilterConfig,
     CrawlerConfig,
+    HashRingConfig,
     HeartbeatConfig,
     LogFormat,
     LoggingConfig,
@@ -39,6 +40,7 @@ class ConfigLoader:
             heartbeat=self._load_heartbeat(),
             redis=self._load_redis(),
             bloom_filter=self._load_bloom_filter(),
+            hash_ring=self._load_hash_ring(),
             rate_limiter=self._load_rate_limiter(),
             logging=self._load_logging(),
         )
@@ -76,6 +78,11 @@ class ConfigLoader:
             key=self._get("CRAWLER_BLOOM_KEY", "crawler:seen-urls", str),
             expected_items=self._get("CRAWLER_BLOOM_EXPECTED_ITEMS", 10_000_000, int),
             false_positive_rate=self._get("CRAWLER_BLOOM_FALSE_POSITIVE_RATE", 0.001, float),
+        )
+
+    def _load_hash_ring(self) -> HashRingConfig:
+        return HashRingConfig(
+            virtual_nodes_per_node=self._get("CRAWLER_HASH_RING_VIRTUAL_NODES", 128, int),
         )
 
     def _load_rate_limiter(self) -> RateLimiterConfig:

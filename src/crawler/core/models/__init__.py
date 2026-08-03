@@ -8,6 +8,7 @@ UTC ``datetime`` values by convention.
 
 from crawler.core.models.fetch import FetchResult
 from crawler.core.models.frontier import QueueEntry
+from crawler.core.models.hashing import RingSnapshot, VirtualNode
 from crawler.core.models.heartbeat import Heartbeat
 from crawler.core.models.node import NodeInfo
 from crawler.core.models.ownership import Ownership
@@ -20,4 +21,6 @@ __all__ = [
     "Ownership",
     "QueueEntry",
     "RateState",
+    "RingSnapshot",
+    "VirtualNode",
 ]

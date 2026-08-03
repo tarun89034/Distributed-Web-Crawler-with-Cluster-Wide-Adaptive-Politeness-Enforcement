@@ -3,10 +3,35 @@
 A horizontally scalable web crawler coordinated through Redis, consistent
 hashing, and per-domain rate limiting.
 
-**Status: Milestone 1 — architectural foundation.** The repository contains
-the full layered/hexagonal skeleton (domain models, value objects, events,
-ports, configuration, logging, composition root) with no crawling behaviour
-yet. See [docs/Architecture.md](docs/Architecture.md) for the design.
+**Status: Milestone 2 — deterministic domain ownership.** On top of the
+layered/hexagonal foundation, the consistent-hash ring is complete: every
+node independently computes the same domain→node assignment, with minimal
+reassignment when the cluster changes size. No fetching, persistence, or
+failure detection yet. See [docs/Architecture.md](docs/Architecture.md) for
+the design.
+
+## Why consistent hashing (and why not modulo)
+
+The naive assignment is `owner = nodes[hash(domain) % len(nodes)]`. It
+balances well but the divisor *is* the cluster size, so changing the cluster
+changes nearly every assignment:
+
+| Cluster change | Modulo | Consistent hashing |
+|---|---|---|
+| 5 → 6 nodes | ~83% of domains move | **15.5%** (measured, 10k domains) |
+| 6 → 5 nodes | ~83% of domains move | **15.5%** |
+
+For a crawler, an 83% reshuffle means almost the whole frontier changes
+hands on every scale event: re-fetching at scale, duplicated work, and
+per-domain politeness and cache state invalidated cluster-wide.
+
+Consistent hashing puts nodes and domains on one circular keyspace and gives
+each domain to the first node clockwise from it. Adding a node captures only
+the arcs just before its own positions — so only ~`1/N` of domains move, and
+they move *onto the new node only*, never between two existing nodes. Each
+node is replicated across 128 virtual nodes to keep those arcs even
+(measured load spread: 216% of fair share with 1 virtual node, 20% with
+128). Lookups are a binary search — O(log(N·V)), ~2 µs.
 
 ## Requirements
 
@@ -28,6 +53,12 @@ Run every quality gate at once:
 ./scripts/check.ps1              # Windows
 ```
 
+Benchmark the hash ring (10k domains across 3/6/12 nodes):
+
+```sh
+uv run python scripts/benchmark_hashring.py
+```
+
 ## Configuration
 
 All configuration is read from `CRAWLER_*` environment variables through a
@@ -42,6 +73,7 @@ development. Key variables:
 | `CRAWLER_HEARTBEAT_INTERVAL_SECONDS` | `5.0` | Heartbeat emission period |
 | `CRAWLER_HEARTBEAT_LIVENESS_TIMEOUT_SECONDS` | `15.0` | Silence before a node is declared dead |
 | `CRAWLER_BLOOM_EXPECTED_ITEMS` | `10000000` | Bloom filter sizing |
+| `CRAWLER_HASH_RING_VIRTUAL_NODES` | `128` | Ring positions per physical node |
 | `CRAWLER_RATE_DEFAULT_RPS` | `1.0` | Default per-domain request rate |
 | `CRAWLER_LOG_LEVEL` / `CRAWLER_LOG_FORMAT` | `INFO` / `json` | Structured logging |
 
@@ -55,10 +87,15 @@ src/crawler/
   core/            pure domain: config, models, value objects, events,
                    exceptions, ports (Protocols), logging factory
   application/     services + use cases (constructor-injected skeletons)
-  infrastructure/  adapters for the ports — filled in by later milestones
+  infrastructure/  adapters for the ports
+    hashing/       consistent hash ring, hash functions, ownership resolver
+    persistence/   filled in by later milestones
+    http/          ''
+    scheduling/    ''
+    messaging/     ''
   presentation/    CLI and status surfaces
   bootstrap/       composition root (the only wiring location)
-tests/             foundation tests: config, value objects, models, errors
+tests/             config, value objects, models, errors, hash ring, ownership
 docs/              architecture documentation
-scripts/           quality-gate runners
+scripts/           quality-gate runners and the hash-ring benchmark
 ```

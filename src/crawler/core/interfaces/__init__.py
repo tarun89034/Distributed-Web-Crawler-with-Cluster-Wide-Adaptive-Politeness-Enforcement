@@ -8,7 +8,12 @@ wired in at the composition root. No implementations exist in this package.
 """
 
 from crawler.core.interfaces.configuration import ConfigurationProvider
-from crawler.core.interfaces.coordination import HashRing, Scheduler, StatusReporter
+from crawler.core.interfaces.coordination import (
+    HashRing,
+    OwnershipResolver,
+    Scheduler,
+    StatusReporter,
+)
 from crawler.core.interfaces.crawling import Fetcher, Parser
 from crawler.core.interfaces.repositories import (
     BloomRepository,
@@ -26,6 +31,7 @@ __all__ = [
     "HashRing",
     "HeartbeatRepository",
     "OwnershipRepository",
+    "OwnershipResolver",
     "Parser",
     "RateRepository",
     "Scheduler",

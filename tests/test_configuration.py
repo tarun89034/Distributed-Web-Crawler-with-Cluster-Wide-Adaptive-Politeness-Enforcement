@@ -26,6 +26,7 @@ class TestDefaults:
         assert config.redis.port == 6379
         assert config.redis.password is None
         assert config.bloom_filter.false_positive_rate == 0.001
+        assert config.hash_ring.virtual_nodes_per_node == 128
         assert config.rate_limiter.default_requests_per_second == 1.0
         assert config.logging.level == "INFO"
         assert config.logging.format is LogFormat.JSON
@@ -45,10 +46,12 @@ class TestOverrides:
                 "CRAWLER_REDIS_PASSWORD": "secret",
                 "CRAWLER_HEARTBEAT_INTERVAL_SECONDS": "2.5",
                 "CRAWLER_HEARTBEAT_LIVENESS_TIMEOUT_SECONDS": "10",
+                "CRAWLER_HASH_RING_VIRTUAL_NODES": "256",
                 "CRAWLER_LOG_LEVEL": "debug",
                 "CRAWLER_LOG_FORMAT": "text",
             }
         )
+        assert config.hash_ring.virtual_nodes_per_node == 256
         assert config.crawler.node_id == "node-a"
         assert config.crawler.max_depth == 3
         assert config.redis.port == 6380
@@ -79,6 +82,11 @@ class TestValidation:
     def test_bloom_false_positive_rate_must_be_a_probability(self) -> None:
         with pytest.raises(ConfigurationError, match="false_positive_rate"):
             load({"CRAWLER_BLOOM_FALSE_POSITIVE_RATE": "1.5"})
+
+    @pytest.mark.parametrize("value", ["0", "-1", "65537"])
+    def test_virtual_node_count_out_of_range_is_rejected(self, value: str) -> None:
+        with pytest.raises(ConfigurationError, match="virtual_nodes_per_node"):
+            load({"CRAWLER_HASH_RING_VIRTUAL_NODES": value})
 
     def test_unknown_log_level_is_rejected(self) -> None:
         with pytest.raises(ConfigurationError, match="log level"):

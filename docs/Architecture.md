@@ -116,6 +116,115 @@ service locator:
 - Nothing reaches into a global registry; there is no global mutable state.
   Two composition roots can coexist in one process (useful for tests).
 
+## Consistent Hashing (ownership layer)
+
+Domain ownership is **computed, not stored**. Every node runs the same ring
+over the same membership and independently derives the same answer to "who
+owns `example.com`?" — no lookup table, no coordination round trip, no
+single point of truth to keep in sync.
+
+### Why consistent hashing rather than modulo
+
+The obvious scheme is `owner = nodes[hash(domain) % len(nodes)]`. It
+distributes evenly, but the divisor is the cluster size, so **changing the
+cluster size changes almost every assignment**. Going from 5 nodes to 6
+remaps roughly 83% of all domains; with 10 nodes it is ~90%. In a crawler
+that means nearly the entire frontier is suddenly owned by a different node
+on every scale event — mass re-fetching, duplicated work, and cache and
+politeness state invalidated cluster-wide.
+
+Consistent hashing places nodes *and* domains in the same circular keyspace
+and assigns each domain to the first node clockwise from it. Adding a node
+only captures the arc immediately preceding its own positions; every other
+arc is untouched. Only ~`1/N` of domains move, and — importantly — they move
+*only onto the new node*, never between two existing nodes. Removal is the
+mirror image: the departing node's arcs merge into their clockwise
+neighbours and nothing else shifts.
+
+| Cluster change | Modulo | Consistent hashing |
+|---|---|---|
+| 5 → 6 nodes | ~83% of domains move | ~17% (measured: 15.5%) |
+| 6 → 5 nodes | ~83% of domains move | ~17% (measured: 15.5%) |
+| Who receives moved domains | any node | only the joining node |
+
+`tests/test_hash_ring.py::TestMinimalMovement` asserts both the fraction and
+the "only onto the new node" invariant over 10,000 domains.
+
+### Virtual nodes
+
+Hashing each physical node to a *single* ring position produces badly uneven
+arcs — with 6 nodes the largest node's load exceeded the smallest by 216% of
+fair share in measurement. Each physical node is therefore replicated across
+`virtual_nodes_per_node` positions (default **128**, via
+`CRAWLER_HASH_RING_VIRTUAL_NODES`), so its total arc is the sum of many
+independent samples and converges on its fair share.
+
+| Virtual nodes per node | Load spread (6 nodes, 10k domains) |
+|---|---|
+| 1 | 215.6% of fair share |
+| 128 | 19.6% of fair share |
+
+The trade-off is linear: memory and construction time grow with
+`nodes × virtual_nodes`, and lookup cost grows only logarithmically.
+
+### Lookup: binary search, O(log(N·V))
+
+Virtual nodes live in a **single list sorted by ring position**, so lookup
+is a `bisect.bisect_left` binary search — never a linear scan. If the search
+runs past the end of the list, the index wraps to `0`, which is the ring's
+closing arc.
+
+Measured on 10,000 domains: 384 virtual nodes → 1.99 µs/lookup; 1,536
+virtual nodes (4×) → 2.22 µs/lookup (+12%). That flatness is the logarithm.
+
+### Collision handling
+
+Two virtual nodes can hash to the same position. This is why ring entries
+are **not** stored in a dictionary keyed by position: a dict would silently
+discard one of the two, losing a replica and making the result depend on
+insertion order.
+
+Instead, entries are ordered by the total key
+`(hash_position, node_id, virtual_index)`. Position alone is only a partial
+order; extending it with the node identifier and replica index makes the
+order **total**, so:
+
+- every colliding replica is retained;
+- the winner among entries sharing a position is the lowest
+  `(node_id, virtual_index)` — a deterministic rule, not an accident of
+  insertion sequence;
+- two nodes that added the same members in different orders build byte-identical
+  rings.
+
+`TestCollisions` drives this with a hash function that maps *every* key to a
+single position — the fully degenerate case — and asserts ownership stays
+deterministic and every replica survives.
+
+### Determinism
+
+Ownership must be reproducible across processes and restarts, so the
+placement inputs are pinned: keys are encoded UTF-8, the SHA-256 digest is
+consumed whole as a big-endian unsigned integer, and virtual node keys are
+`"{node_id}#{index}"`. `TestSha256HashFunction::test_matches_known_digest`
+pins the digest contract — changing any of these silently reshuffles
+ownership cluster-wide, so it should be treated as a wire format.
+
+SHA-256 is chosen for its uniform output distribution, not its cryptographic
+strength; `HashFunction` is a Protocol so it can be swapped (for a faster
+non-cryptographic digest, say) without touching ring logic.
+
+### Trade-offs accepted
+
+- **Ring rebuild on removal is O(N·V)** — removal filters the sorted list.
+  Removals are rare relative to lookups, so the simpler code wins.
+- **Not thread-safe** — the crawler drives the ring from a single asyncio
+  event loop. Concurrent mutation would need external synchronisation.
+- **No weighting** — all nodes get equal replica counts. Heterogeneous
+  capacity would be expressed as per-node virtual node counts, which the
+  ring does not currently support.
+- **No replication factor** — each domain has exactly one owner. Ownership
+  hand-off during node failure is the heartbeat milestone's concern.
+
 ## Errors
 
 All deliberate failures derive from `CrawlerError`, so process boundaries
@@ -141,7 +250,7 @@ Each subsequent milestone fills in a hole that already has a shape:
 | Milestone | Lands in | Implements port(s) | Core changes needed |
 |---|---|---|---|
 | Redis persistence | `infrastructure/persistence` | all repositories | none |
-| Consistent hashing | `infrastructure/hashing` | `HashRing` | none |
+| ~~Consistent hashing~~ ✅ | `infrastructure/hashing` | `HashRing`, `OwnershipResolver` | ports refined, `VirtualNode`/`RingSnapshot` models added |
 | Heartbeats & membership | `application` + `infrastructure` | uses `HeartbeatRepository` | none |
 | Bloom filter | `infrastructure/persistence` | `BloomRepository` | none |
 | Token-bucket rate limiting | `infrastructure/scheduling` | `Scheduler`, uses `RateRepository` | none |

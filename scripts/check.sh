@@ -4,8 +4,8 @@ set -eu
 cd "$(dirname "$0")/.."
 
 uv sync
-uv run ruff format --check src tests
-uv run ruff check src tests
+uv run ruff format --check src tests scripts
+uv run ruff check src tests scripts
 uv run mypy
 uv run pytest
 

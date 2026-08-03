@@ -5,10 +5,10 @@ Set-Location (Join-Path $PSScriptRoot "..")
 uv sync
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-uv run ruff format --check src tests
+uv run ruff format --check src tests scripts
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-uv run ruff check src tests
+uv run ruff check src tests scripts
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
 uv run mypy
