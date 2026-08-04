@@ -20,6 +20,7 @@ from crawler.core.interfaces import (
     ConfigurationProvider,
     Fetcher,
     HeartbeatRepository,
+    Parser,
     RatePolicy,
     RateRepository,
     RingMembershipRepository,
@@ -27,7 +28,11 @@ from crawler.core.interfaces import (
 from crawler.core.logging import configure_logging
 from crawler.core.value_objects import NodeID
 from crawler.infrastructure.hashing import ConsistentHashRing, HashRingOwnershipResolver
-from crawler.infrastructure.http import AiohttpFetcher, HttpSessionProvider
+from crawler.infrastructure.http import (
+    AiohttpFetcher,
+    BeautifulSoupParser,
+    HttpSessionProvider,
+)
 from crawler.infrastructure.persistence import (
     RedisConnectionProvider,
     RedisHeartbeatRepository,
@@ -64,6 +69,7 @@ class CompositionRoot:
         "_local_node_id",
         "_ownership_resolver",
         "_ownership_service",
+        "_parser",
         "_politeness",
         "_rate_policy",
         "_rate_repository",
@@ -81,6 +87,8 @@ class CompositionRoot:
         self._hash_ring = ConsistentHashRing(
             virtual_nodes_per_node=config.hash_ring.virtual_nodes_per_node
         )
+        # Parsing needs no I/O, so unlike the fetcher it is built eagerly.
+        self._parser = BeautifulSoupParser()
         self._ownership_resolver = HashRingOwnershipResolver(self._hash_ring)
         self._ownership_service = OwnershipService(self._hash_ring, self._ownership_resolver)
         self._retry_policy = RetryPolicy.from_config(config.redis)
@@ -189,6 +197,15 @@ class CompositionRoot:
         if self._fetcher is None:
             self._fetcher = AiohttpFetcher(self.http, self._config.http, clock=system_clock)
         return self._fetcher
+
+    @property
+    def parser(self) -> Parser:
+        """Turns fetched bytes into discovered URLs.
+
+        Annotated with the port: nothing above infrastructure sees
+        BeautifulSoup.
+        """
+        return self._parser
 
     @property
     def redis(self) -> RedisConnectionProvider:

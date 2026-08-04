@@ -658,6 +658,102 @@ The shape also keeps the signature stable. Retries, deadlines, and trace
 identifiers extend the context rather than growing `fetch()`'s parameter
 list, so the `Fetcher` port stops changing once callers pass a context.
 
+### The parsing layer
+
+`BeautifulSoupParser` turns a `FetchResult` into a `ParseResult`: discovered
+URLs, title, canonical URL, robots directives, and the encoding actually
+used. It extracts; it decides nothing.
+
+#### Why raw bytes are preserved as far as the parser
+
+The fetcher hands over bytes precisely so this component can answer the
+encoding question with all the evidence in hand. Encoding is declared in
+several places that routinely disagree, and the parser consults them in
+order of how much the crawler trusts them:
+
+| Order | Source | Why it ranks there |
+|---|---|---|
+| 1 | `Content-Type` charset | The server's explicit statement about what it sent |
+| 2 | `<meta charset>` | The document's own statement — needs the bytes, which is why decoding cannot happen earlier |
+| 3 | Byte-order mark | Unambiguous when present, but frequently absent |
+| 4 | UTF-8 | The overwhelmingly common default |
+
+Had the fetcher decoded, only source 1 would have been available, and a
+wrong guess is unrecoverable — the original bytes are gone.
+
+A name Python cannot look up is skipped rather than trusted, so a typo in a
+header does not stop a page being read. **Decoding failures are never passed
+over in silence**: the detected encoding is tried strictly, then UTF-8
+strictly, and only then are undecodable bytes replaced — with a warning
+naming the encoding and counting the replacements, so a systematically
+mis-declared site is visible rather than quietly producing damaged text.
+
+One subtlety: a byte-order mark survives decoding whenever the *header* chose
+the encoding, since `utf-8` keeps the mark where `utf-8-sig` would consume
+it. Left in place it becomes a stray character before the first tag and
+upsets tag matching, so it is stripped from the decoded text regardless of
+which source won.
+
+#### Why URL normalisation is reused, not reimplemented
+
+Extracted links are resolved to absolute form and then passed through
+`crawler.core.normalization.normalize_url` — the same function
+`RoutingService` uses. This is not tidiness; it is a correctness
+requirement.
+
+Ownership is `hash(domain) → node`. If the parser normalised even slightly
+differently from the router, the same page reached by two paths would
+produce two identities, hash to two positions, and be crawled by two nodes —
+each believing it owned the domain. A second normaliser would not fail
+loudly; it would drift, and the symptom would be duplicate crawling that
+looks like a hashing bug.
+
+There is exactly one normaliser, and `TestNormalisationIsReused` asserts the
+parser's output matches the canonical form.
+
+#### Why canonical URLs are extracted but not acted upon
+
+`<link rel="canonical">` is recorded in `ParseResult.canonical_url` and does
+**not** replace `source_url`. Honouring it is a crawl decision with real
+consequences — a mistaken or hostile canonical could redirect crawl budget
+to another site entirely, or collapse a whole section of pages into one —
+and it needs context the parser does not have: whether the target is
+same-origin, whether it has already been crawled, whether it is owned by
+this node.
+
+The same reasoning covers `<meta name="robots">`. The parser records
+`noindex` and `nofollow`; it does not suppress extraction because a page
+asked it to. `test_directives_are_recorded_not_obeyed` pins that: a page
+declaring `nofollow` still yields its links, and what to do about the
+declaration is a later milestone's decision on later milestones' terms.
+
+#### Extraction rules
+
+Only `<a href>` is read — images, scripts, and stylesheets are resources, not
+crawlable pages. Skipped: empty hrefs, fragment-only links (`#section`,
+which address the same document), and the `javascript:`, `mailto:`, `tel:`,
+`data:`, and `file:` schemes. Anything surviving that must still satisfy the
+`URL` value object, so non-web schemes are dropped at the boundary rather
+than by a second list.
+
+**Duplicates are preserved.** Collapsing them is deduplication, which belongs
+to the Bloom-filter milestone and must work *across* pages; doing a partial
+job here would leave the real mechanism looking redundant while catching only
+the easy cases.
+
+**`<base href>` is honoured** where present, resolved against the document
+URL if itself relative. This goes slightly beyond "resolve against
+`final_url`", and deliberately: the tag exists to change the resolution base,
+and ignoring it yields confidently wrong URLs on every page that declares
+one.
+
+#### Cost
+
+Measured with the standard library's `html.parser` backend on 50-link pages:
+~3.2 ms per page, ~300 pages/s, ~15,500 links/s, and flat from 100 to 1,000
+pages. The backend is a constructor argument, so `lxml` can be selected where
+it is installed; the default avoids a compiled dependency.
+
 ### Why the parser is a separate milestone
 
 Fetching and parsing fail in unrelated ways and scale differently. Fetching
@@ -930,7 +1026,7 @@ Each subsequent milestone fills in a hole that already has a shape:
 | ~~Local politeness engine~~ ✅ | `infrastructure/scheduling` | `DispatchGate` | `PolitenessSnapshot` model, `Clock`, `dispatch_lookahead` |
 | Adaptive rate control (AIMD) | `infrastructure/scheduling` | `RatePolicy` | none — replaces `ConstantRatePolicy` |
 | ~~HTTP fetching~~ ✅ | `infrastructure/http` | `Fetcher` | `FetchResult` extended, `HttpConfig`, fetch events |
-| HTML parsing & link extraction | `infrastructure/http` | `Parser` | none |
+| ~~HTML parsing & link extraction~~ ✅ | `infrastructure/http` | `Parser` | `ParseResult` model, `RobotsDirective`, parse events |
 | Status/monitoring | `presentation/status` | `StatusReporter` | none (ring visualization already landed here) |
 | Event dispatcher | `infrastructure/messaging` | consumes `core.events` | none |
 

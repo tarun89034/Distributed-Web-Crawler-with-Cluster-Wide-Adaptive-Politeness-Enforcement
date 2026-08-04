@@ -115,6 +115,24 @@ class FetchFailed(DomainEvent):
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
+class ParseStarted(DomainEvent):
+    """A fetched document was handed to the parser."""
+
+    url: URL
+    content_length: int
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class ParseCompleted(DomainEvent):
+    """A document was parsed and its links extracted."""
+
+    url: URL
+    number_of_links: int
+    parse_duration_seconds: float
+    encoding: str
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
 class DispatchAllowed(DomainEvent):
     """Politeness cleared a candidate for dispatch."""
 

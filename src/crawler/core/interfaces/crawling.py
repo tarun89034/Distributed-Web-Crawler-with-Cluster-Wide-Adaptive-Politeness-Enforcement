@@ -1,10 +1,8 @@
 """Crawling ports: fetching pages and extracting links."""
 
-from collections.abc import Sequence
 from typing import Protocol
 
-from crawler.core.models import FetchContext, FetchResult
-from crawler.core.value_objects import URL
+from crawler.core.models import FetchContext, FetchResult, ParseResult
 
 
 class Fetcher(Protocol):
@@ -32,12 +30,18 @@ class Fetcher(Protocol):
 
 
 class Parser(Protocol):
-    """Extracts crawlable links from a fetched page.
+    """Extracts links and metadata from a fetched page.
 
-    Parsing is CPU-bound, so the port is synchronous; callers offload to an
-    executor if needed.
+    Parsing is CPU-bound and needs no I/O, so the port is synchronous —
+    unlike :class:`Fetcher`. Callers offload to an executor if a document is
+    large enough to matter.
     """
 
-    def extract_links(self, page: FetchResult) -> Sequence[URL]:
-        """Return absolute URLs discovered in ``page``, resolved and filtered."""
+    def parse(self, page: FetchResult) -> ParseResult:
+        """Return the links and metadata found in ``page``.
+
+        Reports what the document says and decides nothing: no URL is
+        filtered for having been seen, none is scheduled, and canonical and
+        robots declarations are recorded rather than obeyed.
+        """
         ...

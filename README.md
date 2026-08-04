@@ -3,11 +3,12 @@
 A horizontally scalable web crawler coordinated through Redis, consistent
 hashing, and per-domain rate limiting.
 
-**Status: Milestone 6 — HTTP fetching.** A discovered URL is normalised,
+**Status: Milestone 7 — HTML parsing.** A discovered URL is normalised,
 routed to its owning node, queued in a bounded local frontier, ordered by
-priority with deterministic ageing, gated by a per-domain token bucket, and
-now **fetched over HTTP**. The fetcher returns raw bytes; parsing, link
-extraction, adaptive rates, and failure recovery are still to come. See
+priority with deterministic ageing, gated by a per-domain token bucket,
+fetched over HTTP, and now **parsed into discovered URLs**. The loop is
+closed except for the decisions that keep it bounded: deduplication,
+adaptive rates, and failure recovery are still to come. See
 [docs/Architecture.md](docs/Architecture.md) for the design.
 
 ## The pipeline
@@ -22,10 +23,24 @@ URL discovered → normalise → resolve owner (local ring)
                         ↓                (prepared, not sent)
         inspect → decide → consume
                         ↓
-                dispatch → FetchContext → Fetcher → FetchResult (raw bytes)
-                                                        ↓
-                                                 Parser (later milestone)
+            dispatch → FetchContext → Fetcher → FetchResult (raw bytes)
+                                                    ↓
+                                                 Parser → ParseResult
+                                                    ↓
+                                          discovered URLs (back to routing,
+                                          once dedup lands)
 ```
+
+The parser answers the encoding question the fetcher deliberately left open
+— `Content-Type` charset, then `<meta charset>`, then a BOM, then UTF-8 —
+and never passes over a decoding failure silently. It extracts links,
+resolves them against the document (honouring `<base href>`), and normalises
+them through the *same* `normalize_url` the router uses, so one page reached
+two ways cannot produce two identities and get crawled twice.
+
+It records `<link rel="canonical">` and `<meta name="robots">` without
+obeying either: acting on them is a crawl decision needing context the parser
+does not have.
 
 The fetcher takes a `FetchContext` — the work item plus this attempt's
 `request_id`, `attempt_number`, and timings — rather than a bare queue entry.
@@ -167,6 +182,15 @@ Benchmark the fetcher (starts its own local server):
 uv run python scripts/benchmark_fetcher.py
 ```
 
+Benchmark the parser (100 and 1000 pages, 50 links each):
+
+```sh
+uv run python scripts/benchmark_parser.py
+```
+
+Measured: 3.2 ms per page, ~300 pages/s, ~15,500 links/s, flat from 100 to
+1,000 pages.
+
 Measured against a local server: warm fetch 0.54 ms, 1,000 sequential
 fetches at 2,700 req/s, 100 concurrent in 64 ms. Connection pooling is worth
 **2.9×** even on loopback, where there is no network latency to hide a
@@ -291,8 +315,9 @@ src/crawler/
                    connection pool, retry, JSON serialization
     scheduling/    LocalFrontier (bounded priority queue with ageing),
                    TokenBucket, PolitenessController — per-domain gating
-    http/          AiohttpFetcher, HttpSessionProvider — async fetching
-                   with a pooled session; Parser arrives later
+    http/          AiohttpFetcher + HttpSessionProvider (async fetching
+                   with a pooled session), BeautifulSoupParser + encoding
+                   detection (bytes → discovered URLs)
     messaging/     filled in by later milestones
   presentation/
     cli/           `crawler` console script

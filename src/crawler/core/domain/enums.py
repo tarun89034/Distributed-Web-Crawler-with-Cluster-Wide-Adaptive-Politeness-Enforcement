@@ -44,6 +44,27 @@ class RateOutcome(StrEnum):
     CLIENT_ERROR = "client-error"
 
 
+class RobotsDirective(StrEnum):
+    """Directives a page may declare via ``<meta name="robots">``.
+
+    Extracted so a later milestone can act on them. The parser records what
+    the page said and forms no opinion: deciding whether to honour
+    ``noindex`` is policy, and policy is not the parser's business.
+    """
+
+    #: The page may be indexed.
+    INDEX = "index"
+
+    #: The page asks not to be indexed.
+    NOINDEX = "noindex"
+
+    #: Links on the page may be followed.
+    FOLLOW = "follow"
+
+    #: Links on the page are asked not to be followed.
+    NOFOLLOW = "nofollow"
+
+
 class CrawlPriority(IntEnum):
     """Scheduling priority of a frontier entry; lower values dequeue first."""
 

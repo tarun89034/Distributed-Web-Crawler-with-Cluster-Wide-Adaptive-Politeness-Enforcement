@@ -7,6 +7,8 @@ requires-python = ">=3.13"
 dependencies = [
     # Asynchronous HTTP client for the fetcher.
     "aiohttp>=3.11",
+    # HTML parsing for link extraction.
+    "beautifulsoup4>=4.12",
     # Coordination store client; only the asyncio interface is used.
     "redis>=5.2",
 ]
