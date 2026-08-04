@@ -48,3 +48,16 @@ class BloomFilterError(CrawlerError):
 
 class RateLimiterError(CrawlerError):
     """Raised when per-domain rate limiting cannot be evaluated."""
+
+
+class FrontierError(CrawlerError):
+    """Raised when a frontier operation cannot be completed."""
+
+
+class FrontierFullError(FrontierError):
+    """Raised when the frontier is at capacity and cannot accept a URL.
+
+    Backpressure is signalled, never absorbed: a full frontier raises so the
+    caller decides what to do. Silently dropping the URL would lose crawl
+    coverage with no trace of what went missing.
+    """

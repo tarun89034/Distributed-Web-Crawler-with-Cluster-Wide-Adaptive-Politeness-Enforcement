@@ -15,6 +15,7 @@ from crawler.core.interfaces.coordination import (
     StatusReporter,
 )
 from crawler.core.interfaces.crawling import Fetcher, Parser
+from crawler.core.interfaces.frontier import Frontier
 from crawler.core.interfaces.repositories import (
     BloomRepository,
     FrontierRepository,
@@ -28,6 +29,7 @@ __all__ = [
     "BloomRepository",
     "ConfigurationProvider",
     "Fetcher",
+    "Frontier",
     "FrontierRepository",
     "HashRing",
     "HeartbeatRepository",

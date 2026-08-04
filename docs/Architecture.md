@@ -270,6 +270,151 @@ ring.
 - **No replication factor** — each domain has exactly one owner. Ownership
   hand-off during node failure is the heartbeat milestone's concern.
 
+## The URL execution pipeline
+
+```
+URL discovered
+      ↓
+RoutingService ──normalise──→ canonical URL
+      ↓
+OwnershipResolver (local ring, no Redis)
+      ↓
+ ┌────┴─────┐
+ │          │
+local     remote
+ │          │
+ ↓          ↓
+SchedulerService   ForwardingEnvelope
+ ↓                 (prepared, not sent)
+LocalFrontier
+ ↓
+dispatch  →  Fetcher (later milestone)
+```
+
+Normalisation runs *first*, so ownership is decided on one canonical form
+and two spellings of the same address can never be assigned to different
+nodes. The rules — and, just as importantly, the transformations
+deliberately **not** applied — are documented in
+`crawler/core/normalization.py`.
+
+### Why a local frontier
+
+The frontier is per-node and in-memory, not a shared queue in Redis. That
+follows directly from the ownership model: a node only ever crawls domains
+it owns, so its queue is private by construction. Nothing else needs to read
+it, and making it shared would buy coordination nobody asked for.
+
+The consequences are worth stating plainly:
+
+- **No round trip on the hot path.** Enqueue costs ~2.7 µs and dequeue
+  ~1.7 µs against ~100 µs+ for a Redis operation over a network.
+- **No contention.** A shared queue would need every node competing on the
+  same keys, with the attendant locking or atomic-pop dance.
+- **It survives a Redis outage.** A node keeps draining work it already
+  holds.
+
+The cost is that queued work is lost if a node dies. That is a deliberate
+trade for this milestone: durable, domain-partitioned frontier storage has
+its own port (`FrontierRepository`) reserved for a later milestone, and
+recovery belongs with failure detection. Note the two are distinct ports on
+purpose — `Frontier` is the in-process scheduling queue a node dispatches
+from; `FrontierRepository` is the durable shared store.
+
+### Why forwarding envelopes instead of sending
+
+When a URL belongs to another node, `RoutingService` builds an immutable
+`ForwardingEnvelope` and returns it. It does not open a connection.
+
+Separating *deciding to forward* from *forwarding* means the routing rules
+are exercised without a network: the tests above assert real routing
+decisions across a live hash ring with no sockets, no ports, and no
+flakiness. It also leaves the transport genuinely open — HTTP, gRPC, or a
+Redis list — without revisiting a single routing decision.
+
+The envelope carries the whole `QueueEntry` rather than a flattened copy of
+its fields. That keeps it lossless: the receiving node can enqueue it with
+depth, parent, and discovery time intact, and there is no second model to
+keep in step with `QueueEntry`. `url` and `priority` are exposed as
+properties for callers that only need those.
+
+### Why the scheduler is separate from the fetcher
+
+The scheduler answers exactly one question — *which URL next?* — and the
+fetcher answers a different one — *how do I retrieve it?*. Keeping them
+apart means:
+
+- Ordering policy is testable exhaustively with no network at all. Every
+  priority, ageing, and fairness test in `tests/test_local_frontier.py`
+  runs in milliseconds.
+- The fetcher can be replaced, parallelised across many workers, or stubbed
+  without touching scheduling.
+- Politeness lands in the right place. The rate-limiting milestone gates
+  *when* a dispatched entry may proceed; it does not change *which* entry is
+  chosen. Those are separate concerns and will stay in separate classes.
+
+`SchedulerService.dispatch_next()` returns a `QueueEntry` and stops. That is
+the end of the pipeline in this milestone.
+
+### Starvation prevention: deterministic ageing
+
+A strict priority queue starves. If `HIGH` work arrives continuously, a
+`LOW` URL is never selected — not rarely, *never*. The fix is deterministic
+ageing, borrowed from operating-system schedulers: a task's effective
+priority improves the longer it waits.
+
+Each entry is scheduled at an **effective** priority:
+
+```
+effective = max(HIGH, base_priority - waited_cycles // aging_interval)
+```
+
+where `waited_cycles` is the number of dispatches that have happened since
+the entry was queued (one dispatch = one scheduling cycle), and
+`aging_interval` is configurable via `CRAWLER_FRONTIER_AGING_INTERVAL`
+(default 100). Entries are ordered by effective priority, then by arrival
+sequence.
+
+With the default interval, a `LOW` entry becomes `NORMAL` after 100
+dispatches and `HIGH` after 200. **Once promoted to `HIGH` it wins on
+arrival order against every URL queued after it** — which is what closes the
+starvation hole, since new `HIGH` arrivals always have a later sequence
+number. The wait is therefore bounded by roughly `2 × aging_interval`
+dispatches plus whatever was already queued ahead of it, and
+`test_starvation_wait_is_bounded_by_two_intervals` asserts exactly that
+bound.
+
+Properties worth noting:
+
+- **Deterministic.** No randomness, no weighting, no heuristics. The same
+  arrival sequence always produces the same dispatch order — asserted by
+  `test_ageing_is_deterministic_across_runs`.
+- **Tunable in one direction.** A larger interval means stricter priority
+  adherence; a smaller one means stronger fairness. Setting it above the
+  workload size reduces the queue to strict priority ordering.
+- **Free.** Entries are held in one FIFO deque per base priority. Within a
+  deque the head is always the oldest and therefore the most promoted
+  member, so choosing the next entry only compares the three heads.
+  Selection is O(1) in queue depth, not O(n) — measured at 2.81 µs per
+  dequeue under mixed priorities at a depth of 100,000, against 1.66 µs for
+  a single priority.
+
+### Backpressure
+
+The frontier is bounded (`CRAWLER_FRONTIER_MAX_SIZE`, default 100,000) and
+raises `FrontierFullError` when full. It never evicts to make room and never
+silently drops a URL: dropping would lose crawl coverage with no trace of
+what went missing, so the caller is told and decides whether to shed load,
+wait, or fail. `SchedulerService` and `RoutingService` both let the error
+propagate rather than absorbing it.
+
+### Metrics
+
+`FrontierSnapshot` is an immutable view: depth, per-priority counts, oldest
+and newest entry age, and capacity. Ages are measured from *enqueue* rather
+than discovery, because queue latency is the operational signal worth
+watching. Taking a snapshot is O(1) in depth — 8 µs at a depth of 100,000 —
+so it is safe to poll.
+
 ## The Redis coordination layer
 
 Redis is a **coordination store**, not a database of record and not a
@@ -445,6 +590,7 @@ Each subsequent milestone fills in a hole that already has a shape:
 | Milestone | Lands in | Implements port(s) | Core changes needed |
 |---|---|---|---|
 | ~~Redis coordination~~ ✅ | `infrastructure/persistence` | `RingMembershipRepository`, `HeartbeatRepository`, `RateRepository` | port vocabulary aligned; `HashRingConfig`/`RedisConfig` extended |
+| ~~URL execution pipeline~~ ✅ | `infrastructure/scheduling`, `application` | `Frontier` | `ForwardingEnvelope`/`FrontierSnapshot` models, `FrontierConfig`, normalisation |
 | Frontier + Bloom persistence | `infrastructure/persistence` | `FrontierRepository`, `BloomRepository` | none |
 | ~~Consistent hashing~~ ✅ | `infrastructure/hashing` | `HashRing`, `OwnershipResolver` | ports refined, `VirtualNode`/`RingSnapshot` models added |
 | Heartbeats & membership | `application` + `infrastructure` | uses `HeartbeatRepository` | none |

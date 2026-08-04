@@ -6,6 +6,8 @@ from crawler.core.exceptions import (
     BloomFilterError,
     ConfigurationError,
     CrawlerError,
+    FrontierError,
+    FrontierFullError,
     HashRingError,
     HeartbeatError,
     NetworkError,
@@ -18,6 +20,8 @@ from crawler.core.exceptions import (
 ALL_ERRORS = [
     BloomFilterError,
     ConfigurationError,
+    FrontierError,
+    FrontierFullError,
     HashRingError,
     HeartbeatError,
     NetworkError,

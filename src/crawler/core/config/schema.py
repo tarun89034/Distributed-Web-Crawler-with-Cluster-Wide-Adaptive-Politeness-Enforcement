@@ -201,6 +201,30 @@ class HashRingConfig:
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
+class FrontierConfig:
+    """Local frontier sizing and fairness settings.
+
+    Attributes:
+        max_size: Capacity of the local frontier. Reaching it raises
+            ``FrontierFullError`` rather than dropping URLs.
+        aging_interval_cycles: Scheduling cycles a waiting entry must endure
+            before it is promoted one priority level. Lower values favour
+            fairness, higher values favour strict priority ordering. See
+            ``docs/Architecture.md`` for the ageing algorithm.
+    """
+
+    max_size: int
+    aging_interval_cycles: int
+
+    def __post_init__(self) -> None:
+        _require(self.max_size >= 1, f"frontier max_size must be >= 1, got {self.max_size}")
+        _require(
+            self.aging_interval_cycles >= 1,
+            f"frontier aging_interval_cycles must be >= 1, got {self.aging_interval_cycles}",
+        )
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
 class RateLimiterConfig:
     """Default politeness limits applied per domain.
 
@@ -252,6 +276,7 @@ class ApplicationConfig:
         redis: Coordination backend connection settings.
         bloom_filter: Seen-URL filter sizing.
         hash_ring: Consistent-hash ring sizing.
+        frontier: Local frontier sizing and fairness.
         rate_limiter: Per-domain politeness defaults.
         logging: Structured-logging settings.
     """
@@ -261,5 +286,6 @@ class ApplicationConfig:
     redis: RedisConfig
     bloom_filter: BloomFilterConfig
     hash_ring: HashRingConfig
+    frontier: FrontierConfig
     rate_limiter: RateLimiterConfig
     logging: LoggingConfig

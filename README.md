@@ -3,13 +3,34 @@
 A horizontally scalable web crawler coordinated through Redis, consistent
 hashing, and per-domain rate limiting.
 
-**Status: Milestone 3 — Redis coordination layer.** On top of the
-layered/hexagonal foundation and the consistent-hash ring, Redis now stores
-the coordination state nodes must share: cluster membership, TTL'd
-heartbeats, and per-domain rate state. Ownership is still computed locally
-and never read from Redis. No fetching, failure detection, or frontier
-persistence yet. See [docs/Architecture.md](docs/Architecture.md) for the
-design.
+**Status: Milestone 4 — URL execution pipeline.** A discovered URL is now
+normalised, routed to its owning node, queued in a bounded local frontier,
+and dispatched by priority with deterministic ageing so low-priority work
+cannot starve. URLs owned elsewhere are packaged as forwarding envelopes
+rather than sent — transport arrives with the networking milestone. No
+fetching, parsing, politeness, or failure recovery yet. See
+[docs/Architecture.md](docs/Architecture.md) for the design.
+
+## The pipeline
+
+```
+URL discovered → normalise → resolve owner (local ring)
+                                    ↓
+                        ┌───────────┴───────────┐
+                     local                   remote
+                        ↓                       ↓
+                 LocalFrontier          ForwardingEnvelope
+                        ↓                (prepared, not sent)
+                    dispatch → Fetcher (later milestone)
+```
+
+Low-priority URLs cannot starve. The frontier ages waiting entries
+deterministically — `effective = max(HIGH, base - waited_cycles //
+aging_interval)` — so a `LOW` URL is promoted a level every
+`CRAWLER_FRONTIER_AGING_INTERVAL` dispatches and, once it reaches `HIGH`,
+beats every URL queued after it. No randomness, no weighting; the wait is
+bounded by roughly two ageing intervals. Selection stays O(1) in queue
+depth.
 
 ## What Redis does and does not do
 
@@ -98,6 +119,15 @@ Benchmark Redis coordination latency (heartbeat write/read, ring load):
 CRAWLER_REDIS_HOST=localhost uv run python scripts/benchmark_redis.py
 ```
 
+Benchmark the local frontier (100k entries, enqueue/dequeue/priority):
+
+```sh
+uv run python scripts/benchmark_frontier.py
+```
+
+Measured on 100,000 entries: enqueue 2.7 µs, dequeue 1.7 µs, dequeue under
+mixed priorities 2.8 µs, snapshot 8 µs at full depth.
+
 ## Testing against Redis
 
 Repository tests run against a real Redis implementation, never a mock. The
@@ -179,6 +209,8 @@ development. Key variables:
 | `CRAWLER_REDIS_RETRY_MAX_DELAY_SECONDS` | `1.0` | Backoff ceiling |
 | `CRAWLER_BLOOM_EXPECTED_ITEMS` | `10000000` | Bloom filter sizing |
 | `CRAWLER_HASH_RING_VIRTUAL_NODES` | `128` | Ring positions per physical node |
+| `CRAWLER_FRONTIER_MAX_SIZE` | `100000` | Local frontier capacity; raises `FrontierFullError` when full |
+| `CRAWLER_FRONTIER_AGING_INTERVAL` | `100` | Dispatches before a waiting URL is promoted one priority level |
 | `CRAWLER_RATE_DEFAULT_RPS` | `1.0` | Default per-domain request rate |
 | `CRAWLER_LOG_LEVEL` / `CRAWLER_LOG_FORMAT` | `INFO` / `json` | Structured logging |
 
@@ -196,8 +228,8 @@ src/crawler/
     hashing/       consistent hash ring, hash functions, ownership resolver
     persistence/   Redis adapters: membership, heartbeats, rate state,
                    connection pool, retry, JSON serialization
+    scheduling/    LocalFrontier — bounded priority queue with ageing
     http/          filled in by later milestones
-    scheduling/    ''
     messaging/     ''
   presentation/
     cli/           `crawler` console script

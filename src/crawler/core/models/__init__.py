@@ -7,7 +7,8 @@ UTC ``datetime`` values by convention.
 """
 
 from crawler.core.models.fetch import FetchResult
-from crawler.core.models.frontier import QueueEntry
+from crawler.core.models.forwarding import ForwardingEnvelope
+from crawler.core.models.frontier import FrontierSnapshot, QueueEntry
 from crawler.core.models.hashing import RingSnapshot, VirtualNode
 from crawler.core.models.heartbeat import Heartbeat
 from crawler.core.models.node import NodeInfo
@@ -16,6 +17,8 @@ from crawler.core.models.rate import RateState
 
 __all__ = [
     "FetchResult",
+    "ForwardingEnvelope",
+    "FrontierSnapshot",
     "Heartbeat",
     "NodeInfo",
     "Ownership",

@@ -12,6 +12,7 @@ from crawler.core.config.schema import (
     ApplicationConfig,
     BloomFilterConfig,
     CrawlerConfig,
+    FrontierConfig,
     HashRingConfig,
     HeartbeatConfig,
     LogFormat,
@@ -41,6 +42,7 @@ class ConfigLoader:
             redis=self._load_redis(),
             bloom_filter=self._load_bloom_filter(),
             hash_ring=self._load_hash_ring(),
+            frontier=self._load_frontier(),
             rate_limiter=self._load_rate_limiter(),
             logging=self._load_logging(),
         )
@@ -90,6 +92,12 @@ class ConfigLoader:
     def _load_hash_ring(self) -> HashRingConfig:
         return HashRingConfig(
             virtual_nodes_per_node=self._get("CRAWLER_HASH_RING_VIRTUAL_NODES", 128, int),
+        )
+
+    def _load_frontier(self) -> FrontierConfig:
+        return FrontierConfig(
+            max_size=self._get("CRAWLER_FRONTIER_MAX_SIZE", 100_000, int),
+            aging_interval_cycles=self._get("CRAWLER_FRONTIER_AGING_INTERVAL", 100, int),
         )
 
     def _load_rate_limiter(self) -> RateLimiterConfig:

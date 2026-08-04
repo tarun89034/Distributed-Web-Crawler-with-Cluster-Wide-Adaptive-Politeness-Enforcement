@@ -8,7 +8,7 @@ them to the application services.
 
 from typing import final
 
-from crawler.application.services import OwnershipService
+from crawler.application.services import OwnershipService, RoutingService, SchedulerService
 from crawler.core.config import (
     ApplicationConfig,
     ConfigLoader,
@@ -22,6 +22,7 @@ from crawler.core.interfaces import (
     RingMembershipRepository,
 )
 from crawler.core.logging import configure_logging
+from crawler.core.value_objects import NodeID
 from crawler.infrastructure.hashing import ConsistentHashRing, HashRingOwnershipResolver
 from crawler.infrastructure.persistence import (
     RedisConnectionProvider,
@@ -30,6 +31,7 @@ from crawler.infrastructure.persistence import (
     RedisRateRepository,
     RetryPolicy,
 )
+from crawler.infrastructure.scheduling import LocalFrontier
 
 
 @final
@@ -46,14 +48,18 @@ class CompositionRoot:
 
     __slots__ = (
         "_config",
+        "_frontier",
         "_hash_ring",
         "_heartbeat_repository",
+        "_local_node_id",
         "_ownership_resolver",
         "_ownership_service",
         "_rate_repository",
         "_redis",
         "_retry_policy",
         "_ring_membership_repository",
+        "_routing_service",
+        "_scheduler_service",
     )
 
     def __init__(self, config: ApplicationConfig) -> None:
@@ -66,6 +72,17 @@ class CompositionRoot:
         self._ownership_resolver = HashRingOwnershipResolver(self._hash_ring)
         self._ownership_service = OwnershipService(self._hash_ring, self._ownership_resolver)
         self._retry_policy = RetryPolicy.from_config(config.redis)
+
+        # The URL execution pipeline: router -> scheduler -> frontier. The
+        # router needs this node's identity to tell local from remote, so the
+        # configured node id is converted to its value object exactly here —
+        # configuration stays primitives, the domain gets a NodeID.
+        self._local_node_id = NodeID(config.crawler.node_id)
+        self._frontier = LocalFrontier(config.frontier)
+        self._scheduler_service = SchedulerService(self._frontier)
+        self._routing_service = RoutingService(
+            self._ownership_resolver, self._scheduler_service, self._local_node_id
+        )
 
         self._redis: RedisConnectionProvider | None = None
         self._heartbeat_repository: RedisHeartbeatRepository | None = None
@@ -91,6 +108,26 @@ class CompositionRoot:
     def ownership_service(self) -> OwnershipService:
         """Application service for membership and ownership operations."""
         return self._ownership_service
+
+    @property
+    def local_node_id(self) -> NodeID:
+        """Identity of this node, as a domain value object."""
+        return self._local_node_id
+
+    @property
+    def frontier(self) -> LocalFrontier:
+        """The local URL frontier this node dispatches from."""
+        return self._frontier
+
+    @property
+    def scheduler_service(self) -> SchedulerService:
+        """Application service deciding which URL is dispatched next."""
+        return self._scheduler_service
+
+    @property
+    def routing_service(self) -> RoutingService:
+        """Application service routing URLs to their owning node."""
+        return self._routing_service
 
     @property
     def retry_policy(self) -> RetryPolicy:

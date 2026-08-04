@@ -2,6 +2,7 @@
 
 from dataclasses import dataclass
 
+from crawler.core.domain import CrawlPriority
 from crawler.core.events.base import DomainEvent
 from crawler.core.models import Heartbeat, NodeInfo, RateState
 from crawler.core.value_objects import URL, DomainName, NodeID
@@ -51,3 +52,40 @@ class RateUpdated(DomainEvent):
     """A domain's rate-limiter state changed."""
 
     state: RateState
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class URLQueued(DomainEvent):
+    """A URL was accepted into this node's local frontier."""
+
+    url: URL
+    priority: CrawlPriority
+    depth: int
+    frontier_depth: int
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class URLDequeued(DomainEvent):
+    """A URL was selected for dispatch and left the frontier.
+
+    ``priority`` is the entry's *base* priority. The effective priority it
+    was scheduled at — after ageing — is an internal frontier concern and is
+    recorded in the frontier's own debug log rather than lifted through the
+    port.
+    """
+
+    url: URL
+    priority: CrawlPriority
+    frontier_depth: int
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class URLForwardPrepared(DomainEvent):
+    """A URL owned by another node was packaged for forwarding.
+
+    Prepared, not sent: transmission belongs to the networking milestone.
+    """
+
+    url: URL
+    destination_node: NodeID
+    priority: CrawlPriority

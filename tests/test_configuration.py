@@ -27,6 +27,8 @@ class TestDefaults:
         assert config.redis.password is None
         assert config.bloom_filter.false_positive_rate == 0.001
         assert config.hash_ring.virtual_nodes_per_node == 128
+        assert config.frontier.max_size == 100_000
+        assert config.frontier.aging_interval_cycles == 100
         assert config.rate_limiter.default_requests_per_second == 1.0
         assert config.logging.level == "INFO"
         assert config.logging.format is LogFormat.JSON
@@ -47,11 +49,15 @@ class TestOverrides:
                 "CRAWLER_HEARTBEAT_INTERVAL_SECONDS": "2.5",
                 "CRAWLER_HEARTBEAT_LIVENESS_TIMEOUT_SECONDS": "10",
                 "CRAWLER_HASH_RING_VIRTUAL_NODES": "256",
+                "CRAWLER_FRONTIER_MAX_SIZE": "500",
+                "CRAWLER_FRONTIER_AGING_INTERVAL": "7",
                 "CRAWLER_LOG_LEVEL": "debug",
                 "CRAWLER_LOG_FORMAT": "text",
             }
         )
         assert config.hash_ring.virtual_nodes_per_node == 256
+        assert config.frontier.max_size == 500
+        assert config.frontier.aging_interval_cycles == 7
         assert config.crawler.node_id == "node-a"
         assert config.crawler.max_depth == 3
         assert config.redis.port == 6380
@@ -87,6 +93,16 @@ class TestValidation:
     def test_virtual_node_count_out_of_range_is_rejected(self, value: str) -> None:
         with pytest.raises(ConfigurationError, match="virtual_nodes_per_node"):
             load({"CRAWLER_HASH_RING_VIRTUAL_NODES": value})
+
+    @pytest.mark.parametrize("value", ["0", "-5"])
+    def test_frontier_max_size_must_be_positive(self, value: str) -> None:
+        with pytest.raises(ConfigurationError, match="max_size"):
+            load({"CRAWLER_FRONTIER_MAX_SIZE": value})
+
+    @pytest.mark.parametrize("value", ["0", "-1"])
+    def test_frontier_aging_interval_must_be_positive(self, value: str) -> None:
+        with pytest.raises(ConfigurationError, match="aging_interval_cycles"):
+            load({"CRAWLER_FRONTIER_AGING_INTERVAL": value})
 
     def test_unknown_log_level_is_rejected(self) -> None:
         with pytest.raises(ConfigurationError, match="log level"):
