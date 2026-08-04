@@ -3,12 +3,12 @@
 A horizontally scalable web crawler coordinated through Redis, consistent
 hashing, and per-domain rate limiting.
 
-**Status: Milestone 4 — URL execution pipeline.** A discovered URL is now
+**Status: Milestone 5 — local politeness engine.** A discovered URL is
 normalised, routed to its owning node, queued in a bounded local frontier,
-and dispatched by priority with deterministic ageing so low-priority work
-cannot starve. URLs owned elsewhere are packaged as forwarding envelopes
-rather than sent — transport arrives with the networking milestone. No
-fetching, parsing, politeness, or failure recovery yet. See
+ordered by priority with deterministic ageing, and now gated by a per-domain
+token bucket before dispatch. Rate-limited URLs stay queued while other
+domains proceed, and `Retry-After` deadlines override available tokens. No
+fetching, parsing, adaptive rates, or failure recovery yet. See
 [docs/Architecture.md](docs/Architecture.md) for the design.
 
 ## The pipeline
@@ -26,10 +26,20 @@ URL discovered → normalise → resolve owner (local ring)
                     dispatch → Fetcher (later milestone)
 ```
 
-Dispatch inspects a `DispatchCandidate` without consuming it, produces a
-`DispatchDecision`, and only then removes the entry. Every candidate is
-allowed today; the per-domain politeness controller slots into the decide
-step, where a rate-limited URL can be held back while staying queued.
+Dispatch inspects a window of `DispatchCandidate`s without consuming any,
+asks the politeness gate which may proceed, and only then removes that one.
+A denied URL **stays queued** — never dropped, never requeued out of order —
+so the scheduler simply dispatches a different domain instead of blocking.
+
+Politeness is a per-domain token bucket: tokens accrue continuously at the
+configured rate up to a burst capacity, and refill is computed lazily from
+elapsed time, so there is no timer and no polling. An explicit `Retry-After`
+deadline denies dispatch regardless of available tokens. `next_wakeup()`
+computes when the next domain becomes eligible — it never sleeps.
+
+Fairness is a deterministic round-robin: among eligible candidates in the
+window, the domain that dispatched least recently wins. Priority selects the
+window; fairness selects within it.
 
 Low-priority URLs cannot starve. The frontier ages waiting entries
 deterministically — `effective = max(HIGH, base - waited_cycles //
@@ -132,6 +142,16 @@ Benchmark the local frontier (100k entries, enqueue/dequeue/priority):
 uv run python scripts/benchmark_frontier.py
 ```
 
+Benchmark the politeness engine (1k and 10k domains):
+
+```sh
+uv run python scripts/benchmark_politeness.py
+```
+
+Measured: eligibility check 0.7 µs, token consume 5.6 µs, full dispatch
+decision over a 32-candidate window 48 µs — flat from 1,000 to 10,000
+domains, since cost scales with the window, not the domain count.
+
 Measured on 100,000 entries: enqueue 2.7 µs, dequeue 1.7 µs, dequeue under
 mixed priorities 2.8 µs, snapshot 8 µs at full depth.
 
@@ -218,7 +238,9 @@ development. Key variables:
 | `CRAWLER_HASH_RING_VIRTUAL_NODES` | `128` | Ring positions per physical node |
 | `CRAWLER_FRONTIER_MAX_SIZE` | `100000` | Local frontier capacity; raises `FrontierFullError` when full |
 | `CRAWLER_FRONTIER_AGING_INTERVAL` | `100` | Dispatches before a waiting URL is promoted one priority level |
-| `CRAWLER_RATE_DEFAULT_RPS` | `1.0` | Default per-domain request rate |
+| `CRAWLER_RATE_DEFAULT_RPS` | `1.0` | Default per-domain request rate (token refill) |
+| `CRAWLER_RATE_BURST_CAPACITY` | `5` | Per-domain burst allowance (bucket capacity) |
+| `CRAWLER_RATE_DISPATCH_LOOKAHEAD` | `32` | Candidates inspected per dispatch, for skipping blocked domains |
 | `CRAWLER_LOG_LEVEL` / `CRAWLER_LOG_FORMAT` | `INFO` / `json` | Structured logging |
 
 The full set, with validation rules, lives in
@@ -235,7 +257,8 @@ src/crawler/
     hashing/       consistent hash ring, hash functions, ownership resolver
     persistence/   Redis adapters: membership, heartbeats, rate state,
                    connection pool, retry, JSON serialization
-    scheduling/    LocalFrontier — bounded priority queue with ageing
+    scheduling/    LocalFrontier (bounded priority queue with ageing),
+                   TokenBucket, PolitenessController — per-domain gating
     http/          filled in by later milestones
     messaging/     ''
   presentation/

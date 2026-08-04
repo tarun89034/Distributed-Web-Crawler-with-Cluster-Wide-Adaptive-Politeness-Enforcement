@@ -5,6 +5,7 @@ describes a durable, domain-partitioned store for a later milestone. This
 port is the *scheduling* queue a single node dispatches from.
 """
 
+from collections.abc import Sequence
 from typing import Protocol
 
 from crawler.core.models import DispatchCandidate, FrontierSnapshot, QueueEntry
@@ -53,6 +54,31 @@ class Frontier(Protocol):
         having to put it back.
 
         Like :meth:`peek`, this advances no scheduling state.
+        """
+        ...
+
+    async def peek_candidates(self, limit: int) -> Sequence[DispatchCandidate]:
+        """Return up to ``limit`` candidates in dispatch order, unconsumed.
+
+        A single head is not enough once dispatch can be gated: if the head's
+        domain is rate-limited, an eligible URL further back must still be
+        reachable, or one blocked domain would stall the whole node. The
+        window is bounded so selection stays O(limit) rather than O(depth).
+
+        Advances no scheduling state.
+        """
+        ...
+
+    async def take(self, candidate: DispatchCandidate) -> QueueEntry | None:
+        """Remove and return the entry behind ``candidate``.
+
+        Counterpart to :meth:`peek_candidates`, for consuming an entry that
+        is not necessarily the head. Returns ``None`` if the candidate is no
+        longer queued.
+
+        Only valid for a candidate obtained from a recent
+        :meth:`peek_candidates` call; implementations may bound how far they
+        search.
         """
         ...
 

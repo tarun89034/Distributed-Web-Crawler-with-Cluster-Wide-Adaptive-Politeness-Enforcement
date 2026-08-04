@@ -104,6 +104,7 @@ class ConfigLoader:
         return RateLimiterConfig(
             default_requests_per_second=self._get("CRAWLER_RATE_DEFAULT_RPS", 1.0, float),
             burst_capacity=self._get("CRAWLER_RATE_BURST_CAPACITY", 5, int),
+            dispatch_lookahead=self._get("CRAWLER_RATE_DISPATCH_LOOKAHEAD", 32, int),
         )
 
     def _load_logging(self) -> LoggingConfig:

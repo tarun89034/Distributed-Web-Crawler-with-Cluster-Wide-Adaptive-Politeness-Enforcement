@@ -8,11 +8,15 @@ these and emit them as structured log records.
 
 from crawler.core.events.base import DomainEvent
 from crawler.core.events.events import (
+    DispatchAllowed,
+    DispatchBlocked,
     HeartbeatReceived,
     NodeJoined,
     NodeLeft,
     OwnershipChanged,
     RateUpdated,
+    RetryAfterRegistered,
+    TokenConsumed,
     URLDequeued,
     URLDiscovered,
     URLForwardPrepared,
@@ -20,12 +24,16 @@ from crawler.core.events.events import (
 )
 
 __all__ = [
+    "DispatchAllowed",
+    "DispatchBlocked",
     "DomainEvent",
     "HeartbeatReceived",
     "NodeJoined",
     "NodeLeft",
     "OwnershipChanged",
     "RateUpdated",
+    "RetryAfterRegistered",
+    "TokenConsumed",
     "URLDequeued",
     "URLDiscovered",
     "URLForwardPrepared",

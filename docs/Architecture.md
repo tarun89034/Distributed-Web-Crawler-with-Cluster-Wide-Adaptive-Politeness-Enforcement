@@ -451,6 +451,116 @@ Properties worth noting:
   dequeue under mixed priorities at a depth of 100,000, against 1.66 µs for
   a single priority.
 
+### The politeness engine
+
+Dispatch eligibility is now real. The gate that milestone 4.5 prepared is
+filled by `PolitenessController`, and the pipeline is
+**Scheduling → Politeness → Dispatch**.
+
+#### Why a token bucket
+
+Politeness means a long-run average request rate per domain, but a rigid
+delay between requests is not what a well-behaved client looks like. A real
+client arrives at a site, makes a few requests in quick succession, then
+settles into a trickle. Three candidate algorithms:
+
+| Approach | Problem |
+|---|---|
+| Fixed delay between requests | Forbids any burst; a page with 5 assets takes 5× longer than a human's browser would |
+| Fixed window counter | Allows 2× the intended rate across a window boundary |
+| **Token bucket** | Enforces the average *and* permits a bounded burst |
+
+Tokens accrue continuously at `refill_rate` up to `capacity`; each dispatch
+spends one. The average is the refill rate; the burst is the capacity.
+
+Refill is computed **lazily from elapsed time**, not by a background task.
+There is no timer, no sweeper, and no polling: a bucket that is never read
+costs nothing, and 10,000 idle domains cost 10,000 floats. Measured at 0.7 µs
+per eligibility check and flat from 1,000 to 10,000 domains.
+
+#### Why dispatch gating rather than delaying at the fetcher
+
+The gate sits *before* the entry leaves the frontier, not after. That
+ordering is the whole design:
+
+- A rate-limited URL **stays queued**. It is not popped and held in a
+  sleeping coroutine, not pushed to a side buffer, and not requeued at the
+  wrong position. Nothing is in flight that a crash would lose.
+- Because it stays queued, the scheduler is free to dispatch a *different*
+  domain immediately instead of blocking a worker.
+- Ordering and politeness stay separable. The frontier still answers "which
+  URL deserves to go next"; the gate answers "may this domain be contacted".
+  Neither has to know how the other decides.
+
+#### Why round-robin between eligible domains
+
+Rate limits alone do not guarantee fairness. Consider one domain with a
+10,000-URL backlog and another with a single URL, both eligible: strict
+frontier order serves the backlog first, and the quiet domain waits behind
+all of it.
+
+The scheduler therefore inspects a **bounded window** of candidates
+(`CRAWLER_RATE_DISPATCH_LOOKAHEAD`, default 32) rather than only the head,
+and among those whose domains are eligible it picks the one whose domain
+dispatched **least recently**, ties broken by frontier order. Every dispatch
+sends its domain to the back of the rotation.
+
+This is deterministic — no weighting, no randomness, and the same inputs
+always produce the same choice. Rotation is tracked by a monotonic dispatch
+counter rather than by timestamp, precisely so that two dispatches sharing
+an instant (trivially the case under a frozen test clock) still have a total
+order.
+
+The trade-off is stated plainly: **priority selects the window, fairness
+selects within it.** A `LOW`-priority URL for a never-contacted domain can
+beat a `HIGH`-priority URL for a busy one, but only across at most
+`lookahead` positions. Widening the window buys more fairness and more
+priority inversion; narrowing it does the reverse. A window of 1 reduces the
+scheduler to strict priority order.
+
+The window is also what stops a single blocked domain from stalling the
+node — with a lookahead of 1, a rate-limited head would deny every dispatch
+while eligible work sat directly behind it.
+
+#### Why nothing sleeps
+
+`next_wakeup()` returns the earliest instant at which some blocked domain
+becomes dispatchable — from a token bucket's `time_until_next_token()` or a
+Retry-After deadline, whichever is sooner. It **computes and returns**. It
+does not sleep, own a timer, or schedule a callback.
+
+That keeps the engine synchronous and exactly testable, and leaves the
+waiting policy to the caller, which is the only party that knows whether it
+has other work to do. One subtlety matters here: the computed wait is rounded
+**up** to whole microseconds, the resolution a `datetime` can represent.
+Returning the exact quotient would let a caller wait the stated duration,
+wake a fraction of a token short, and spin — reintroducing the busy-wait the
+method exists to prevent.
+
+#### Retry-After outranks tokens
+
+An explicit `Retry-After` deadline denies dispatch **regardless of available
+tokens**. A full bucket is not permission to ignore a site that asked to be
+left alone. Deadlines expire on their own and are cleared lazily; a deadline
+already in the past is recorded as no deadline, so a stale header cannot
+wedge a domain permanently.
+
+#### How the adaptive (AIMD) controller will fit
+
+Nothing about rates is decided here — this milestone only *enforces* a
+configured rate. Adaptive control changes the rate in response to feedback,
+and plugs in at two seams that already exist:
+
+| Seam | Purpose |
+|---|---|
+| `PolitenessController.set_rate(domain, rps)` | Retune a live bucket. `TokenBucket.set_refill_rate` credits elapsed time at the *old* rate first, so retuning never retroactively reprices time already served, and the existing balance survives. |
+| `register_retry_after(...)` | Already the "back off hard" path a 429 or 503 will drive. |
+
+So AIMD becomes a policy object that observes fetch outcomes and calls
+`set_rate` — additive decrease on errors, additive increase on sustained
+success. The gate, the frontier, the scheduler, and the round-robin need no
+changes: they consume whatever rate the bucket currently holds.
+
 ### Backpressure
 
 The frontier is bounded (`CRAWLER_FRONTIER_MAX_SIZE`, default 100,000) and
@@ -648,7 +758,8 @@ Each subsequent milestone fills in a hole that already has a shape:
 | ~~Consistent hashing~~ ✅ | `infrastructure/hashing` | `HashRing`, `OwnershipResolver` | ports refined, `VirtualNode`/`RingSnapshot` models added |
 | Heartbeats & membership | `application` + `infrastructure` | uses `HeartbeatRepository` | none |
 | Bloom filter | `infrastructure/persistence` | `BloomRepository` | none |
-| Token-bucket rate limiting | `infrastructure/scheduling` | `Scheduler`, uses `RateRepository` | none — `SchedulerService._decide` is the seam |
+| ~~Local politeness engine~~ ✅ | `infrastructure/scheduling` | `DispatchGate` | `PolitenessSnapshot` model, `Clock`, `dispatch_lookahead` |
+| Adaptive rate control (AIMD) | `infrastructure/scheduling` | policy over `PolitenessController.set_rate` | none — the seam exists |
 | Fetching & parsing | `infrastructure/http` | `Fetcher`, `Parser` | none |
 | Status/monitoring | `presentation/status` | `StatusReporter` | none (ring visualization already landed here) |
 | Event dispatcher | `infrastructure/messaging` | consumes `core.events` | none |

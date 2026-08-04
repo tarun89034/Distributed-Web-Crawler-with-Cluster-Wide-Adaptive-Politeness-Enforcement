@@ -6,7 +6,7 @@ prevents starvation.
 """
 
 from collections import deque
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Final, final
@@ -26,6 +26,11 @@ _PRIORITIES: Final = tuple(sorted(CrawlPriority))
 
 #: The most urgent priority; ageing can never promote past it.
 _BEST_PRIORITY: Final = _PRIORITIES[0]
+
+#: How far into a bucket :meth:`LocalFrontier.take` will search. Candidates
+#: come from a bounded lookahead, so a match is always near the front; the
+#: bound stops a stale candidate from costing a full-queue scan.
+_TAKE_SCAN_LIMIT: Final = 4096
 
 
 def _utc_now() -> datetime:
@@ -194,6 +199,87 @@ class LocalFrontier:
             return None
         pending = selected[1]
         return DispatchCandidate.from_entry(pending.entry, pending.sequence)
+
+    async def peek_candidates(self, limit: int) -> Sequence[DispatchCandidate]:
+        """Return up to ``limit`` candidates in dispatch order, unconsumed.
+
+        A bounded k-way merge across the priority buckets. Within a bucket
+        entries are already ordered by ``(effective priority, arrival)`` —
+        an older entry can only be *more* promoted than a younger one — so
+        merging the three cursors yields true dispatch order without sorting
+        anything. Cost is O(limit), independent of queue depth.
+
+        Advances no scheduling state.
+
+        Raises:
+            ValueError: If ``limit`` is not positive.
+        """
+        if limit < 1:
+            raise ValueError(f"limit must be >= 1, got {limit}")
+
+        cursors = dict.fromkeys(self._buckets, 0)
+        candidates: list[DispatchCandidate] = []
+        while len(candidates) < limit:
+            best_priority: CrawlPriority | None = None
+            best_pending: _PendingEntry | None = None
+            best_key: tuple[int, int] | None = None
+            for priority, bucket in self._buckets.items():
+                index = cursors[priority]
+                if index >= len(bucket):
+                    continue
+                pending = bucket[index]
+                key = (
+                    int(
+                        self.effective_priority(
+                            pending.entry.priority, self._cycle - pending.enqueued_cycle
+                        )
+                    ),
+                    pending.sequence,
+                )
+                if best_key is None or key < best_key:
+                    best_key, best_priority, best_pending = key, priority, pending
+            if best_pending is None or best_priority is None:
+                break
+            cursors[best_priority] += 1
+            candidates.append(
+                DispatchCandidate.from_entry(best_pending.entry, best_pending.sequence)
+            )
+        return tuple(candidates)
+
+    async def take(self, candidate: DispatchCandidate) -> QueueEntry | None:
+        """Remove and return the entry behind ``candidate``.
+
+        Lets the scheduler consume an entry that is not the head, which is
+        what happens when the head's domain is rate-limited and an eligible
+        URL further back goes instead.
+
+        The search is bounded by :data:`_TAKE_SCAN_LIMIT` positions into the
+        candidate's bucket, so a stale candidate costs a bounded scan rather
+        than a walk of the whole queue. Returns ``None`` if the entry is not
+        found within that bound.
+
+        Like :meth:`dequeue`, this counts as a dispatch and advances the
+        cycle counter, so ageing accrues whichever entry was taken.
+        """
+        bucket = self._buckets[candidate.entry.priority]
+        for index, pending in enumerate(bucket):
+            if index >= _TAKE_SCAN_LIMIT:
+                break
+            if pending.sequence != candidate.enqueue_sequence:
+                continue
+            del bucket[index]
+            self._cycle += 1
+            _logger.debug(
+                "frontier take",
+                extra={
+                    "url": pending.entry.url.value,
+                    "priority": pending.entry.priority.name,
+                    "position": index,
+                    "waited_cycles": self._cycle - 1 - pending.enqueued_cycle,
+                },
+            )
+            return pending.entry
+        return None
 
     async def size(self) -> int:
         """Return the number of queued entries."""

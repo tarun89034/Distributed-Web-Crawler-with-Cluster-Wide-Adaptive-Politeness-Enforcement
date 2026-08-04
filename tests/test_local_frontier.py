@@ -358,6 +358,115 @@ class TestSnapshot:
         assert snapshot.depth == 1
 
 
+class TestDispatchWindow:
+    """`peek_candidates` and `take`, which gating needs to skip a blocked head."""
+
+    async def test_empty_frontier_yields_no_candidates(self) -> None:
+        assert await a_frontier().peek_candidates(8) == ()
+
+    async def test_candidates_come_back_in_dispatch_order(self) -> None:
+        frontier = a_frontier()
+        await frontier.enqueue(an_entry("low", CrawlPriority.LOW))
+        await frontier.enqueue(an_entry("high", CrawlPriority.HIGH))
+        await frontier.enqueue(an_entry("normal", CrawlPriority.NORMAL))
+        window = await frontier.peek_candidates(3)
+        assert [c.entry.url.value.rsplit("/", 1)[-1] for c in window] == [
+            "high",
+            "normal",
+            "low",
+        ]
+
+    async def test_window_matches_repeated_dequeue_order(self) -> None:
+        # The window must predict exactly what draining would produce.
+        entries = [(f"n{index}", CrawlPriority(index % 3)) for index in range(12)]
+        window_frontier = a_frontier()
+        drain_frontier = a_frontier()
+        for name, priority in entries:
+            await window_frontier.enqueue(an_entry(name, priority))
+            await drain_frontier.enqueue(an_entry(name, priority))
+        window = await window_frontier.peek_candidates(12)
+        assert [c.entry.url.value for c in window] == [
+            f"https://example.com/{name}" for name in await drain(drain_frontier, 12)
+        ]
+
+    async def test_window_is_bounded_by_limit(self) -> None:
+        frontier = a_frontier()
+        for index in range(20):
+            await frontier.enqueue(an_entry(f"n{index}"))
+        assert len(await frontier.peek_candidates(5)) == 5
+
+    async def test_window_is_shorter_than_limit_when_queue_is(self) -> None:
+        frontier = a_frontier()
+        await frontier.enqueue(an_entry("only"))
+        assert len(await frontier.peek_candidates(10)) == 1
+
+    async def test_peeking_consumes_nothing(self) -> None:
+        frontier = a_frontier()
+        for index in range(5):
+            await frontier.enqueue(an_entry(f"n{index}"))
+        await frontier.peek_candidates(5)
+        await frontier.peek_candidates(5)
+        assert await frontier.size() == 5
+
+    async def test_peeking_advances_no_scheduling_state(self) -> None:
+        frontier = a_frontier(aging_interval=2)
+        await frontier.enqueue(an_entry("low", CrawlPriority.LOW))
+        await frontier.enqueue(an_entry("high", CrawlPriority.HIGH))
+        for _ in range(20):
+            window = await frontier.peek_candidates(2)
+            assert window[0].entry.priority is CrawlPriority.HIGH
+
+    async def test_rejects_a_non_positive_limit(self) -> None:
+        with pytest.raises(ValueError, match="limit"):
+            await a_frontier().peek_candidates(0)
+
+    async def test_take_removes_the_named_entry(self) -> None:
+        frontier = a_frontier()
+        for index in range(3):
+            await frontier.enqueue(an_entry(f"n{index}"))
+        window = await frontier.peek_candidates(3)
+        taken = await frontier.take(window[1])
+        assert taken is not None
+        assert taken.url.value.endswith("/n1")
+        assert await frontier.size() == 2
+
+    async def test_take_can_skip_the_head(self) -> None:
+        # Exactly what happens when the head's domain is rate-limited.
+        frontier = a_frontier()
+        await frontier.enqueue(an_entry("blocked"))
+        await frontier.enqueue(an_entry("eligible"))
+        window = await frontier.peek_candidates(2)
+        await frontier.take(window[1])
+        assert await drain(frontier, 1) == ["blocked"]
+
+    async def test_take_leaves_remaining_order_intact(self) -> None:
+        frontier = a_frontier()
+        for index in range(5):
+            await frontier.enqueue(an_entry(f"n{index}"))
+        window = await frontier.peek_candidates(5)
+        await frontier.take(window[2])
+        assert await drain(frontier, 4) == ["n0", "n1", "n3", "n4"]
+
+    async def test_take_of_an_absent_candidate_returns_none(self) -> None:
+        frontier = a_frontier()
+        await frontier.enqueue(an_entry("only"))
+        window = await frontier.peek_candidates(1)
+        assert await frontier.take(window[0]) is not None
+        assert await frontier.take(window[0]) is None
+
+    async def test_take_counts_as_a_dispatch_for_ageing(self) -> None:
+        # Skipping the head must still age everything left behind.
+        frontier = a_frontier(aging_interval=2)
+        await frontier.enqueue(an_entry("aged", CrawlPriority.LOW))
+        for index in range(4):
+            await frontier.enqueue(an_entry(f"h{index}", CrawlPriority.HIGH))
+        for _ in range(4):
+            window = await frontier.peek_candidates(4)
+            eligible = next(c for c in window if c.entry.priority is CrawlPriority.HIGH)
+            await frontier.take(eligible)
+        assert await drain(frontier, 1) == ["aged"]
+
+
 class TestStress:
     async def test_one_hundred_thousand_enqueue_dequeue(self) -> None:
         total = 100_000

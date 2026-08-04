@@ -1,0 +1,412 @@
+"""Per-domain politeness: token buckets, Retry-After, and domain fairness.
+
+Implements the :class:`~crawler.core.interfaces.DispatchGate` port. See
+``docs/Architecture.md`` for why gating sits between scheduling and dispatch.
+"""
+
+from collections.abc import Iterable, Sequence
+from dataclasses import dataclass
+from datetime import datetime, timedelta
+from typing import Final, final
+
+from crawler.core.clock import Clock
+from crawler.core.config import RateLimiterConfig
+from crawler.core.events import DispatchAllowed, RetryAfterRegistered, TokenConsumed
+from crawler.core.exceptions import RateLimiterError
+from crawler.core.logging import get_logger
+from crawler.core.models import (
+    READY,
+    DispatchCandidate,
+    DispatchDecision,
+    DomainPolitenessView,
+    PolitenessSnapshot,
+)
+from crawler.core.value_objects import DomainName
+from crawler.infrastructure.scheduling.token_bucket import TokenBucket
+
+_logger = get_logger(__name__)
+
+#: A domain has no tokens left; it becomes eligible again as they refill.
+REASON_RATE_LIMITED: Final = "rate-limited"
+
+#: The domain asked to be left alone until a deadline.
+REASON_RETRY_AFTER: Final = "retry-after"
+
+#: Sentinel rank for a domain that has never dispatched, so it sorts ahead
+#: of every domain that has.
+_NEVER_DISPATCHED: Final = -1
+
+
+@dataclass(slots=True)
+class DomainPolitenessState:
+    """Live politeness state for one domain.
+
+    Mutable by design: a token bucket is a running balance, not a value.
+    Callers outside the controller should read
+    :meth:`PolitenessController.current_state`, which returns an immutable
+    view instead.
+
+    Attributes:
+        domain: The domain this state governs.
+        bucket: Its token bucket.
+        requests_per_second: The rate currently configured for it.
+        last_dispatch_at: When it last released a URL, or ``None``.
+        last_dispatch_sequence: Monotonic rank of its last dispatch, used for
+            round-robin. Deliberately separate from ``last_dispatch_at``:
+            two dispatches can share a timestamp — trivially so under a
+            frozen test clock — and rotation must still be a total order.
+        retry_after_until: Deadline before which dispatch is refused
+            outright, or ``None``.
+        dispatch_count: How many dispatches this domain has been granted.
+    """
+
+    domain: DomainName
+    bucket: TokenBucket
+    requests_per_second: float
+    last_dispatch_at: datetime | None = None
+    last_dispatch_sequence: int = _NEVER_DISPATCHED
+    retry_after_until: datetime | None = None
+    dispatch_count: int = 0
+
+
+@final
+class PolitenessController:
+    """Decides whether a domain may be contacted, and records that it was.
+
+    Two independent brakes, checked in that order:
+
+    1. **Retry-After.** An explicit deadline from the site. While it holds,
+       dispatch is refused no matter how many tokens are available — the
+       site asked to be left alone, and a full bucket is not permission to
+       ignore that.
+    2. **Token bucket.** The configured steady-state rate with a burst
+       allowance.
+
+    Domains are tracked lazily: state is created the first time a domain is
+    seen, starting with a full bucket so a newly discovered site can be
+    contacted at once.
+
+    Nothing here sleeps or owns a timer. :meth:`next_wakeup` computes when
+    the next domain becomes eligible and leaves waiting to the caller.
+    """
+
+    __slots__ = ("_capacity", "_clock", "_default_rate", "_dispatch_counter", "_states")
+
+    def __init__(self, config: RateLimiterConfig, *, clock: Clock) -> None:
+        """Initialise the controller.
+
+        Args:
+            config: Default per-domain rate and burst capacity.
+            clock: Source of the current time; never read from the system
+                clock directly.
+        """
+        self._default_rate = config.default_requests_per_second
+        self._capacity = float(config.burst_capacity)
+        self._clock = clock
+        self._states: dict[DomainName, DomainPolitenessState] = {}
+        self._dispatch_counter = 0
+
+    @property
+    def tracked_domains(self) -> int:
+        """Number of domains with politeness state."""
+        return len(self._states)
+
+    def can_dispatch(self, domain: DomainName) -> bool:
+        """Return whether ``domain`` may be contacted right now.
+
+        Pure inspection — no tokens are spent, so asking is free and
+        repeatable.
+        """
+        return self._blocking_reason(domain) is None
+
+    def evaluate(self, candidate: DispatchCandidate) -> DispatchDecision:
+        """Return whether ``candidate`` may be dispatched now."""
+        reason = self._blocking_reason(candidate.domain)
+        if reason is None:
+            return DispatchDecision.allow(candidate)
+        return DispatchDecision.deny(candidate, reason)
+
+    def select(self, candidates: Sequence[DispatchCandidate]) -> DispatchDecision:
+        """Choose which candidate to dispatch, favouring domain fairness.
+
+        ``candidates`` arrives in the frontier's dispatch order. Among those
+        whose domains are eligible, the one whose domain dispatched least
+        recently wins, ties broken by that order. That is a deterministic
+        round-robin: every dispatch sends its domain to the back of the
+        rotation, so a domain with a deep backlog cannot monopolise the node
+        while other eligible domains wait.
+
+        Reordering is confined to this window, so priority and ageing still
+        govern *which* work is under consideration; fairness only decides
+        between the contenders.
+
+        Raises:
+            ValueError: If ``candidates`` is empty — there would be nothing
+                to report a decision about.
+        """
+        if not candidates:
+            raise ValueError("select requires at least one candidate")
+
+        best: DispatchCandidate | None = None
+        best_rank: tuple[int, int] | None = None
+        for position, candidate in enumerate(candidates):
+            if self._blocking_reason(candidate.domain) is not None:
+                continue
+            state = self._states.get(candidate.domain)
+            rank = (
+                state.last_dispatch_sequence if state is not None else _NEVER_DISPATCHED,
+                position,
+            )
+            if best_rank is None or rank < best_rank:
+                best_rank = rank
+                best = candidate
+
+        if best is None:
+            head = candidates[0]
+            reason = self._blocking_reason(head.domain) or REASON_RATE_LIMITED
+            return DispatchDecision.deny(head, reason)
+        return DispatchDecision.allow(best, READY)
+
+    def reserve(self, candidate: DispatchCandidate) -> None:
+        """Charge ``candidate``'s dispatch against its domain's allowance.
+
+        Raises:
+            RateLimiterError: If the domain had no token to spend. Reaching
+                here means the candidate was dispatched without an allowing
+                decision, which is a scheduling bug rather than a rate
+                condition, so it is loud rather than silently tolerated.
+        """
+        remaining = self.reserve_token(candidate.domain)
+        event = DispatchAllowed(
+            domain=candidate.domain,
+            url=candidate.entry.url,
+            remaining_tokens=remaining,
+        )
+        # Adapter-level detail at DEBUG: the scheduler logs the dispatch
+        # itself at INFO, and duplicating it here would double every
+        # dispatched URL in the log stream.
+        _logger.debug(
+            "dispatch allowed",
+            extra={
+                "event": type(event).__name__,
+                "event_id": str(event.event_id),
+                "domain": candidate.domain.value,
+                "url": candidate.entry.url.value,
+                "remaining_tokens": round(remaining, 4),
+            },
+        )
+
+    def reserve_token(self, domain: DomainName) -> float:
+        """Spend one token for ``domain`` and record the dispatch.
+
+        Returns:
+            Tokens remaining after the charge.
+
+        Raises:
+            RateLimiterError: If no token was available.
+        """
+        state = self._state_for(domain)
+        if not state.bucket.consume():
+            raise RateLimiterError(
+                f"no token available for {domain.value}; "
+                "reserve_token was called without an allowing decision"
+            )
+        self._dispatch_counter += 1
+        state.last_dispatch_at = self._clock()
+        state.last_dispatch_sequence = self._dispatch_counter
+        state.dispatch_count += 1
+
+        remaining = state.bucket.peek()
+        event = TokenConsumed(domain=domain, tokens_consumed=1.0, remaining_tokens=remaining)
+        _logger.debug(
+            "token consumed",
+            extra={
+                "event": type(event).__name__,
+                "domain": domain.value,
+                "remaining_tokens": round(remaining, 4),
+                "dispatch_count": state.dispatch_count,
+            },
+        )
+        return remaining
+
+    def register_retry_after(self, domain: DomainName, until: datetime) -> None:
+        """Refuse dispatch for ``domain`` until ``until``.
+
+        A deadline already in the past is recorded as no deadline rather
+        than rejected, so a stale header cannot wedge a domain.
+
+        Raises:
+            RateLimiterError: If ``until`` is not timezone-aware, since
+                comparing it to the clock would otherwise be ambiguous.
+        """
+        if until.tzinfo is None:
+            raise RateLimiterError(
+                f"retry-after deadline for {domain.value} must be timezone-aware"
+            )
+        state = self._state_for(domain)
+        now = self._clock()
+        state.retry_after_until = until if until > now else None
+
+        event = RetryAfterRegistered(domain=domain, retry_after_until=until)
+        _logger.info(
+            "retry-after registered",
+            extra={
+                "event": type(event).__name__,
+                "event_id": str(event.event_id),
+                "domain": domain.value,
+                "retry_after_until": until.isoformat(),
+                "active": state.retry_after_until is not None,
+            },
+        )
+
+    def register_retry_after_seconds(self, domain: DomainName, seconds: float) -> None:
+        """Refuse dispatch for ``domain`` for ``seconds`` from now.
+
+        Convenience for the delta form of the ``Retry-After`` header.
+
+        Raises:
+            RateLimiterError: If ``seconds`` is negative.
+        """
+        if seconds < 0:
+            raise RateLimiterError(f"retry-after seconds must be >= 0, got {seconds}")
+        self.register_retry_after(domain, self._clock() + timedelta(seconds=seconds))
+
+    def clear_retry_after(self, domain: DomainName) -> None:
+        """Drop any Retry-After deadline held against ``domain``."""
+        state = self._states.get(domain)
+        if state is not None:
+            state.retry_after_until = None
+
+    def set_rate(self, domain: DomainName, requests_per_second: float) -> None:
+        """Retune ``domain``'s steady-state rate, keeping its balance.
+
+        The seam the adaptive controller writes through; this milestone
+        never varies a rate on its own.
+
+        Raises:
+            RateLimiterError: If the rate is not positive.
+        """
+        state = self._state_for(domain)
+        state.bucket.set_refill_rate(requests_per_second)
+        state.requests_per_second = requests_per_second
+
+    def current_state(self, domain: DomainName) -> DomainPolitenessView:
+        """Return an immutable view of ``domain``'s politeness state.
+
+        Creates state for an unseen domain, so the answer always describes
+        what dispatch would actually do.
+        """
+        return self._view_for(self._state_for(domain))
+
+    def next_wakeup(self, domains: Iterable[DomainName] | None = None) -> datetime | None:
+        """Return when the next blocked domain becomes eligible.
+
+        Args:
+            domains: Restrict the answer to these domains — normally the ones
+                with queued work, since a blocked domain with an empty queue
+                is not a reason to wake. Defaults to every tracked domain.
+
+        Returns:
+            The earliest instant at which some considered domain becomes
+            dispatchable, or ``None`` if none is blocked.
+
+        This computes a deadline and nothing else: no sleeping, no timer, no
+        callback. The caller decides what to do with it.
+        """
+        considered = (
+            self._states.values()
+            if domains is None
+            else [self._states[d] for d in domains if d in self._states]
+        )
+        now = self._clock()
+        earliest: datetime | None = None
+        for state in considered:
+            ready_at = self._ready_at(state, now)
+            if ready_at is None:
+                continue
+            earliest = ready_at if earliest is None else min(earliest, ready_at)
+        return earliest
+
+    def snapshot(self) -> PolitenessSnapshot:
+        """Return an immutable view of every tracked domain."""
+        now = self._clock()
+        views = tuple(
+            self._view_for(state)
+            for state in sorted(self._states.values(), key=lambda s: s.domain.value)
+        )
+        return PolitenessSnapshot(taken_at=now, domains=views, next_wakeup=self.next_wakeup())
+
+    def _state_for(self, domain: DomainName) -> DomainPolitenessState:
+        state = self._states.get(domain)
+        if state is None:
+            state = DomainPolitenessState(
+                domain=domain,
+                bucket=TokenBucket(
+                    capacity=self._capacity,
+                    refill_rate=self._default_rate,
+                    clock=self._clock,
+                ),
+                requests_per_second=self._default_rate,
+            )
+            self._states[domain] = state
+        return state
+
+    def _blocking_reason(self, domain: DomainName) -> str | None:
+        """Return why ``domain`` is held back, or ``None`` if it may proceed."""
+        state = self._state_for(domain)
+        # The clock is only read when a deadline exists: this runs once per
+        # candidate in every dispatch window, and the overwhelming majority
+        # of domains have no Retry-After outstanding.
+        if state.retry_after_until is not None:
+            if self._clock() < state.retry_after_until:
+                return REASON_RETRY_AFTER
+            # Expired: clear it lazily so the check stays cheap.
+            state.retry_after_until = None
+        if state.bucket.peek() < 1.0:
+            return REASON_RATE_LIMITED
+        return None
+
+    def _ready_at(self, state: DomainPolitenessState, now: datetime) -> datetime | None:
+        """Return when ``state`` becomes dispatchable, or ``None`` if it is."""
+        if state.retry_after_until is not None and now < state.retry_after_until:
+            return state.retry_after_until
+        wait = state.bucket.time_until_next_token()
+        if wait <= 0:
+            return None
+        return now + timedelta(seconds=wait)
+
+    def _view_for(self, state: DomainPolitenessState) -> DomainPolitenessView:
+        now = self._clock()
+        active_deadline = (
+            state.retry_after_until
+            if state.retry_after_until is not None and now < state.retry_after_until
+            else None
+        )
+        tokens = state.bucket.peek()
+        return DomainPolitenessView(
+            domain=state.domain,
+            available_tokens=tokens,
+            capacity=state.bucket.capacity,
+            requests_per_second=state.requests_per_second,
+            retry_after_until=active_deadline,
+            blocked=active_deadline is not None or tokens < 1.0,
+            last_dispatch_at=state.last_dispatch_at,
+            queued_dispatches=state.dispatch_count,
+        )
+
+    def retry_after_for(self, domain: DomainName) -> datetime | None:
+        """Return ``domain``'s active Retry-After deadline, if any.
+
+        Lets the scheduler annotate a blocked dispatch with the deadline
+        without reaching into controller internals.
+        """
+        state = self._states.get(domain)
+        if state is None or state.retry_after_until is None:
+            return None
+        return state.retry_after_until if self._clock() < state.retry_after_until else None
+
+    def __repr__(self) -> str:
+        return (
+            f"PolitenessController(domains={len(self._states)}, "
+            f"rate={self._default_rate}, capacity={self._capacity})"
+        )

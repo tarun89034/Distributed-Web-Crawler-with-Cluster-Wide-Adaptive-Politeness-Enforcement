@@ -9,6 +9,7 @@ them to the application services.
 from typing import final
 
 from crawler.application.services import OwnershipService, RoutingService, SchedulerService
+from crawler.core.clock import system_clock
 from crawler.core.config import (
     ApplicationConfig,
     ConfigLoader,
@@ -31,7 +32,7 @@ from crawler.infrastructure.persistence import (
     RedisRateRepository,
     RetryPolicy,
 )
-from crawler.infrastructure.scheduling import LocalFrontier
+from crawler.infrastructure.scheduling import LocalFrontier, PolitenessController
 
 
 @final
@@ -54,6 +55,7 @@ class CompositionRoot:
         "_local_node_id",
         "_ownership_resolver",
         "_ownership_service",
+        "_politeness",
         "_rate_repository",
         "_redis",
         "_retry_policy",
@@ -78,8 +80,13 @@ class CompositionRoot:
         # configured node id is converted to its value object exactly here —
         # configuration stays primitives, the domain gets a NodeID.
         self._local_node_id = NodeID(config.crawler.node_id)
-        self._frontier = LocalFrontier(config.frontier)
-        self._scheduler_service = SchedulerService(self._frontier)
+        self._frontier = LocalFrontier(config.frontier, clock=system_clock)
+        self._politeness = PolitenessController(config.rate_limiter, clock=system_clock)
+        self._scheduler_service = SchedulerService(
+            self._frontier,
+            self._politeness,
+            lookahead=config.rate_limiter.dispatch_lookahead,
+        )
         self._routing_service = RoutingService(
             self._ownership_resolver, self._scheduler_service, self._local_node_id
         )
@@ -118,6 +125,11 @@ class CompositionRoot:
     def frontier(self) -> LocalFrontier:
         """The local URL frontier this node dispatches from."""
         return self._frontier
+
+    @property
+    def politeness(self) -> PolitenessController:
+        """Per-domain politeness gate applied before dispatch."""
+        return self._politeness
 
     @property
     def scheduler_service(self) -> SchedulerService:

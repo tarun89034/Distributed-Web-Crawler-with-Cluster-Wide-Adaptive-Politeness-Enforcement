@@ -1,6 +1,7 @@
 """Concrete domain events emitted by the crawler."""
 
 from dataclasses import dataclass
+from datetime import datetime
 
 from crawler.core.domain import CrawlPriority
 from crawler.core.events.base import DomainEvent
@@ -77,6 +78,46 @@ class URLDequeued(DomainEvent):
     url: URL
     priority: CrawlPriority
     frontier_depth: int
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class DispatchAllowed(DomainEvent):
+    """Politeness cleared a candidate for dispatch."""
+
+    domain: DomainName
+    url: URL
+    remaining_tokens: float
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class DispatchBlocked(DomainEvent):
+    """Politeness held a candidate back; it remains queued.
+
+    ``retry_after_until`` is set only when an explicit Retry-After deadline
+    was the cause, as opposed to an empty token bucket.
+    """
+
+    domain: DomainName
+    url: URL
+    reason: str
+    retry_after_until: datetime | None = None
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class TokenConsumed(DomainEvent):
+    """A domain's token bucket was charged for a dispatch."""
+
+    domain: DomainName
+    tokens_consumed: float
+    remaining_tokens: float
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class RetryAfterRegistered(DomainEvent):
+    """A domain asked to be left alone until a deadline."""
+
+    domain: DomainName
+    retry_after_until: datetime
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)

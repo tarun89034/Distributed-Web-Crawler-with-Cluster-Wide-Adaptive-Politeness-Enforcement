@@ -1,7 +1,10 @@
 """The :class:`SchedulerService`."""
 
-from crawler.core.events import URLDequeued, URLQueued
-from crawler.core.interfaces import Frontier
+from collections.abc import Sequence
+from datetime import datetime
+
+from crawler.core.events import DispatchBlocked, URLDequeued, URLQueued
+from crawler.core.interfaces import DispatchGate, Frontier
 from crawler.core.logging import get_logger
 from crawler.core.models import (
     DispatchCandidate,
@@ -12,9 +15,13 @@ from crawler.core.models import (
 
 _logger = get_logger(__name__)
 
+#: Lookahead used when no gate is configured. One candidate suffices,
+#: because a gate that never denies always picks the head.
+_UNGATED_LOOKAHEAD = 1
+
 
 class SchedulerService:
-    """Decides *which* URL is dispatched next, and whether it may go now.
+    """Decides which URL is dispatched next, and whether it may go now.
 
     The scheduler sits between the frontier and the fetcher so that ordering
     is decided independently of fetching. A fetcher can then be replaced,
@@ -23,27 +30,52 @@ class SchedulerService:
 
     Dispatch runs in three steps — **inspect, decide, consume**:
 
-    1. :meth:`Frontier.peek_candidate` yields a :class:`DispatchCandidate`
-       without removing it.
-    2. :meth:`_decide` returns a :class:`DispatchDecision`.
-    3. Only an allowed decision consumes the entry.
+    1. :meth:`Frontier.peek_candidates` yields a bounded window of
+       :class:`DispatchCandidate` values without removing any.
+    2. The :class:`~crawler.core.interfaces.DispatchGate` chooses one, or
+       denies them all.
+    3. Only an allowed candidate is taken from the frontier, and only then
+       is its allowance charged.
 
-    Today step 2 always allows, so behaviour is identical to dequeueing
-    directly. The shape exists because per-domain politeness slots into step
-    2: a rate-limited URL must stay queued, which means the decision has to
-    be made *before* anything is removed.
+    A denied candidate stays queued and is offered again next call. Nothing
+    is discarded, reordered on rejection, or put back.
 
-    **A note for that milestone.** Steps 1 and 3 are currently separated by
-    no suspension point — ``peek_candidate`` and ``dequeue`` complete
-    synchronously when awaited, so no other task can interleave and the
-    entry consumed is necessarily the one inspected. When :meth:`_decide`
-    starts performing I/O (a token-bucket read), that stops being true, and
-    concurrent dispatchers would then need the inspect-to-consume window
-    closed explicitly.
+    Without a gate the scheduler behaves exactly as it did before politeness
+    existed: a window of one, and the head always wins.
+
+    **On the inspect-to-consume window.** Steps 1 to 3 contain no suspension
+    point — the frontier and gate calls all complete synchronously when
+    awaited, so no other task can interleave and the entry consumed is
+    necessarily the one inspected. The local politeness engine needs no I/O,
+    so this holds today. A gate that awaited a network round trip would
+    break it, and concurrent dispatchers would then need the window closed
+    explicitly.
     """
 
-    def __init__(self, frontier: Frontier) -> None:
+    def __init__(
+        self,
+        frontier: Frontier,
+        gate: DispatchGate | None = None,
+        *,
+        lookahead: int | None = None,
+    ) -> None:
+        """Initialise the scheduler.
+
+        Args:
+            frontier: Queue of URLs awaiting dispatch.
+            gate: Politeness gate. Omit to dispatch without gating.
+            lookahead: Candidates considered per dispatch. Defaults to one
+                when ungated, and must be given when a gate is supplied that
+                can deny — otherwise a blocked head would stall the node.
+
+        Raises:
+            ValueError: If ``lookahead`` is not positive.
+        """
+        if lookahead is not None and lookahead < 1:
+            raise ValueError(f"lookahead must be >= 1, got {lookahead}")
         self._frontier = frontier
+        self._gate = gate
+        self._lookahead = lookahead if lookahead is not None else _UNGATED_LOOKAHEAD
 
     async def submit(self, entry: QueueEntry) -> None:
         """Accept ``entry`` into the frontier.
@@ -74,35 +106,30 @@ class SchedulerService:
         )
 
     async def dispatch_next(self) -> QueueEntry | None:
-        """Return the next entry to crawl, or ``None`` if nothing is ready.
+        """Return the next entry to crawl, or ``None`` if nothing may go.
 
-        ``None`` means either that the frontier is empty or that the next
-        candidate was not allowed to proceed. A candidate held back stays
-        queued and is offered again on the following call.
+        ``None`` means either that the frontier is empty or that every
+        candidate in the window was held back. Held candidates stay queued.
 
         This is the end of the pipeline for now. A future fetcher consumes
         what this returns; the scheduler forms no opinion about what happens
         to it afterwards.
         """
-        candidate = await self._frontier.peek_candidate()
-        if candidate is None:
+        candidates = await self._frontier.peek_candidates(self._lookahead)
+        if not candidates:
             return None
 
-        decision = self._decide(candidate)
+        decision = self._decide(candidates)
         if not decision.allowed:
-            _logger.debug(
-                "dispatch withheld",
-                extra={
-                    "url": candidate.entry.url.value,
-                    "domain": candidate.domain.value,
-                    "reason": decision.reason,
-                },
-            )
+            self._log_blocked(decision)
             return None
 
-        entry = await self._frontier.dequeue()
+        entry = await self._frontier.take(decision.candidate)
         if entry is None:  # pragma: no cover - no suspension point above
             return None
+
+        if self._gate is not None:
+            self._gate.reserve(decision.candidate)
 
         depth = await self._frontier.size()
         event = URLDequeued(url=entry.url, priority=entry.priority, frontier_depth=depth)
@@ -112,13 +139,26 @@ class SchedulerService:
                 "event": type(event).__name__,
                 "event_id": str(event.event_id),
                 "url": entry.url.value,
-                "domain": candidate.domain.value,
+                "domain": decision.candidate.domain.value,
                 "priority": entry.priority.name,
                 "reason": decision.reason,
                 "frontier_depth": depth,
             },
         )
         return entry
+
+    async def next_wakeup(self) -> datetime | None:
+        """Return when a blocked domain next becomes dispatchable.
+
+        ``None`` when nothing is waiting on politeness — either because no
+        gate is configured or because work is dispatchable right now.
+
+        Purely a computation. The scheduler never sleeps and owns no timer;
+        a caller with an idle worker decides what to do with the deadline.
+        """
+        if self._gate is None:
+            return None
+        return self._gate.next_wakeup()
 
     async def peek_next(self) -> QueueEntry | None:
         """Return the entry that would dispatch next, without consuming it."""
@@ -140,17 +180,36 @@ class SchedulerService:
         """Return an immutable metrics view of the frontier."""
         return await self._frontier.snapshot()
 
-    def _decide(self, candidate: DispatchCandidate) -> DispatchDecision:
-        """Return whether ``candidate`` may be dispatched now.
+    def _decide(self, candidates: Sequence[DispatchCandidate]) -> DispatchDecision:
+        """Return which candidate may be dispatched, if any.
 
-        Ordering has already chosen this candidate; the only question left is
-        whether anything should hold it back. Nothing does yet, so every
-        candidate is allowed and dispatch behaves exactly as an unconditional
-        dequeue.
-
-        The per-domain politeness controller replaces this body. It will need
-        to await a token-bucket read, so this becomes a coroutine then — see
-        the class docstring for what that implies about the window between
-        inspecting and consuming.
+        Ordering has already chosen the window; the gate decides which of
+        them may proceed. Without a gate the head always wins, which is
+        exactly the pre-politeness behaviour.
         """
-        return DispatchDecision.allow(candidate)
+        if self._gate is None:
+            return DispatchDecision.allow(candidates[0])
+        return self._gate.select(candidates)
+
+    def _log_blocked(self, decision: DispatchDecision) -> None:
+        """Record that a dispatch was withheld, and why.
+
+        At DEBUG rather than INFO: a rate-limited crawler withholds on every
+        poll while it waits, so this is high-volume by nature. The dispatches
+        that *do* happen are the INFO-level signal.
+        """
+        event = DispatchBlocked(
+            domain=decision.domain,
+            url=decision.candidate.entry.url,
+            reason=decision.reason,
+        )
+        _logger.debug(
+            "dispatch blocked",
+            extra={
+                "event": type(event).__name__,
+                "event_id": str(event.event_id),
+                "url": decision.candidate.entry.url.value,
+                "domain": decision.domain.value,
+                "reason": decision.reason,
+            },
+        )

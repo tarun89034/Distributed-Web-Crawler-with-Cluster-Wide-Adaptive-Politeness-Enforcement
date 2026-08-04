@@ -231,10 +231,18 @@ class RateLimiterConfig:
     Attributes:
         default_requests_per_second: Steady-state request rate per domain.
         burst_capacity: Maximum tokens a domain bucket can accumulate.
+        dispatch_lookahead: How many queued candidates the scheduler
+            considers per dispatch. One is not enough once dispatch can be
+            gated: if the head's domain is rate-limited, an eligible URL
+            behind it must still be reachable, or a single busy domain would
+            stall the node. Larger values find eligible work more often at a
+            linear cost per dispatch, and widen the window inside which
+            domain fairness may reorder relative to priority.
     """
 
     default_requests_per_second: float
     burst_capacity: int
+    dispatch_lookahead: int
 
     def __post_init__(self) -> None:
         _require(
@@ -244,6 +252,10 @@ class RateLimiterConfig:
         _require(
             self.burst_capacity >= 1,
             f"burst_capacity must be >= 1, got {self.burst_capacity}",
+        )
+        _require(
+            self.dispatch_lookahead >= 1,
+            f"dispatch_lookahead must be >= 1, got {self.dispatch_lookahead}",
         )
 
 
