@@ -41,6 +41,12 @@ Fairness is a deterministic round-robin: among eligible candidates in the
 window, the domain that dispatched least recently wins. Priority selects the
 window; fairness selects within it.
 
+*How fast* a domain may be crawled is separated from *how that rate is
+enforced*: a `RatePolicy` supplies the rate and the token bucket enforces it.
+The only implementation is `ConstantRatePolicy`, returning the configured
+RPS for every domain; adaptive control replaces that one class without the
+controller, gate, or scheduler changing.
+
 Low-priority URLs cannot starve. The frontier ages waiting entries
 deterministically — `effective = max(HIGH, base - waited_cycles //
 aging_interval)` — so a `LOW` URL is promoted a level every

@@ -13,12 +13,14 @@ from crawler.infrastructure.scheduling.politeness import (
     DomainPolitenessState,
     PolitenessController,
 )
+from crawler.infrastructure.scheduling.rate_policy import ConstantRatePolicy
 from crawler.infrastructure.scheduling.token_bucket import TokenBucket
 
 __all__ = [
     "REASON_RATE_LIMITED",
     "REASON_RETRY_AFTER",
     "AllowAllDispatchGate",
+    "ConstantRatePolicy",
     "DomainPolitenessState",
     "LocalFrontier",
     "PolitenessController",

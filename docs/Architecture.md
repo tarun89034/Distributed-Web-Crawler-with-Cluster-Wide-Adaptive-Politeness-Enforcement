@@ -545,21 +545,55 @@ left alone. Deadlines expire on their own and are cleared lazily; a deadline
 already in the past is recorded as no deadline, so a stale header cannot
 wedge a domain permanently.
 
+#### Rate policy: deciding versus enforcing
+
+Two questions hide inside "rate limiting", and they belong to different
+components:
+
+| Question | Answered by |
+|---|---|
+| *How fast should this domain be crawled?* | `RatePolicy` |
+| *How is that rate enforced?* | `TokenBucket`, inside `PolitenessController` |
+
+The controller no longer reads `CRAWLER_RATE_DEFAULT_RPS` itself; it asks
+`RatePolicy.current_rate(domain)` when it first sees a domain. The only
+implementation is `ConstantRatePolicy`, which returns the configured rate for
+every domain — exactly the previous behaviour, now expressed as a policy
+rather than assumed.
+
+Note what stayed behind: **burst capacity is not a policy concern.** The
+policy answers "how fast", which the bucket's refill rate expresses.
+Capacity describes how bursty the enforcement mechanism is willing to be, and
+remains configuration.
+
+`RatePolicy.update_rate(domain, feedback)` is the reporting side.
+`RateFeedback` carries a `RateOutcome` — success, throttled, server error,
+timeout, client error — chosen by what each says about *load* rather than by
+status code: a `404` and a `200` both mean the site is coping, while a `503`
+and a timeout both mean it is not. `CLIENT_ERROR` exists precisely so a wave
+of 404s is not mistaken for overload.
+
+Feedback deliberately carries no domain of its own, since the policy receives
+the domain alongside it; duplicating it would create two fields that could
+disagree.
+
 #### How the adaptive (AIMD) controller will fit
 
-Nothing about rates is decided here — this milestone only *enforces* a
-configured rate. Adaptive control changes the rate in response to feedback,
-and plugs in at two seams that already exist:
+Nothing about *choosing* rates happens yet — the constant policy ignores
+every observation, which is its contract rather than an omission. Adaptive
+control replaces that one class, and the seams it needs already exist:
 
 | Seam | Purpose |
 |---|---|
-| `PolitenessController.set_rate(domain, rps)` | Retune a live bucket. `TokenBucket.set_refill_rate` credits elapsed time at the *old* rate first, so retuning never retroactively reprices time already served, and the existing balance survives. |
-| `register_retry_after(...)` | Already the "back off hard" path a 429 or 503 will drive. |
+| `RatePolicy` | Where AIMD lives. It observes outcomes via `update_rate` and answers `current_rate` — additive increase on sustained success, multiplicative decrease on throttling or errors. |
+| `PolitenessController.record_feedback(...)` | Passes an observation to the policy and re-syncs the bucket if the rate moved. Already wired; with the constant policy it is a no-op. |
+| `TokenBucket.set_refill_rate(...)` | Credits elapsed time at the *old* rate before switching, so retuning never retroactively reprices time already served and the existing balance survives. |
+| `register_retry_after(...)` | The "back off hard" path, independent of any rate. |
 
-So AIMD becomes a policy object that observes fetch outcomes and calls
-`set_rate` — additive decrease on errors, additive increase on sustained
-success. The gate, the frontier, the scheduler, and the round-robin need no
-changes: they consume whatever rate the bucket currently holds.
+Nothing else changes. The gate, the frontier, the scheduler, and the
+round-robin consume whatever rate the bucket currently holds and have no
+opinion about how it was chosen. `PolitenessController.set_rate` remains as a
+manual operational override that bypasses the policy.
 
 ### Backpressure
 
@@ -759,7 +793,7 @@ Each subsequent milestone fills in a hole that already has a shape:
 | Heartbeats & membership | `application` + `infrastructure` | uses `HeartbeatRepository` | none |
 | Bloom filter | `infrastructure/persistence` | `BloomRepository` | none |
 | ~~Local politeness engine~~ ✅ | `infrastructure/scheduling` | `DispatchGate` | `PolitenessSnapshot` model, `Clock`, `dispatch_lookahead` |
-| Adaptive rate control (AIMD) | `infrastructure/scheduling` | policy over `PolitenessController.set_rate` | none — the seam exists |
+| Adaptive rate control (AIMD) | `infrastructure/scheduling` | `RatePolicy` | none — replaces `ConstantRatePolicy` |
 | Fetching & parsing | `infrastructure/http` | `Fetcher`, `Parser` | none |
 | Status/monitoring | `presentation/status` | `StatusReporter` | none (ring visualization already landed here) |
 | Event dispatcher | `infrastructure/messaging` | consumes `core.events` | none |

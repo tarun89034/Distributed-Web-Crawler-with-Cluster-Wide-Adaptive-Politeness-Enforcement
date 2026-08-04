@@ -15,7 +15,7 @@ from crawler.core.models.heartbeat import Heartbeat
 from crawler.core.models.node import NodeInfo
 from crawler.core.models.ownership import Ownership
 from crawler.core.models.politeness import DomainPolitenessView, PolitenessSnapshot
-from crawler.core.models.rate import RateState
+from crawler.core.models.rate import RateFeedback, RateState
 
 __all__ = [
     "READY",
@@ -30,6 +30,7 @@ __all__ = [
     "Ownership",
     "PolitenessSnapshot",
     "QueueEntry",
+    "RateFeedback",
     "RateState",
     "RingSnapshot",
     "VirtualNode",

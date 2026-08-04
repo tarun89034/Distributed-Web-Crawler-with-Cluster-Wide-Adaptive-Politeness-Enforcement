@@ -19,6 +19,7 @@ from crawler.core.config import (
 from crawler.core.interfaces import (
     ConfigurationProvider,
     HeartbeatRepository,
+    RatePolicy,
     RateRepository,
     RingMembershipRepository,
 )
@@ -32,7 +33,11 @@ from crawler.infrastructure.persistence import (
     RedisRateRepository,
     RetryPolicy,
 )
-from crawler.infrastructure.scheduling import LocalFrontier, PolitenessController
+from crawler.infrastructure.scheduling import (
+    ConstantRatePolicy,
+    LocalFrontier,
+    PolitenessController,
+)
 
 
 @final
@@ -56,6 +61,7 @@ class CompositionRoot:
         "_ownership_resolver",
         "_ownership_service",
         "_politeness",
+        "_rate_policy",
         "_rate_repository",
         "_redis",
         "_retry_policy",
@@ -81,7 +87,10 @@ class CompositionRoot:
         # configuration stays primitives, the domain gets a NodeID.
         self._local_node_id = NodeID(config.crawler.node_id)
         self._frontier = LocalFrontier(config.frontier, clock=system_clock)
-        self._politeness = PolitenessController(config.rate_limiter, clock=system_clock)
+        self._rate_policy = ConstantRatePolicy.from_config(config.rate_limiter)
+        self._politeness = PolitenessController(
+            config.rate_limiter, clock=system_clock, rate_policy=self._rate_policy
+        )
         self._scheduler_service = SchedulerService(
             self._frontier,
             self._politeness,
@@ -125,6 +134,15 @@ class CompositionRoot:
     def frontier(self) -> LocalFrontier:
         """The local URL frontier this node dispatches from."""
         return self._frontier
+
+    @property
+    def rate_policy(self) -> RatePolicy:
+        """Decides how fast each domain may be crawled.
+
+        Annotated with the port: the adaptive policy replaces this
+        implementation without anything downstream noticing.
+        """
+        return self._rate_policy
 
     @property
     def politeness(self) -> PolitenessController:

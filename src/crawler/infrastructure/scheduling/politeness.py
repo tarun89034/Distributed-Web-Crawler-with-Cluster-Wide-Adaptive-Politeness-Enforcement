@@ -13,6 +13,7 @@ from crawler.core.clock import Clock
 from crawler.core.config import RateLimiterConfig
 from crawler.core.events import DispatchAllowed, RetryAfterRegistered, TokenConsumed
 from crawler.core.exceptions import RateLimiterError
+from crawler.core.interfaces import RatePolicy
 from crawler.core.logging import get_logger
 from crawler.core.models import (
     READY,
@@ -20,8 +21,10 @@ from crawler.core.models import (
     DispatchDecision,
     DomainPolitenessView,
     PolitenessSnapshot,
+    RateFeedback,
 )
 from crawler.core.value_objects import DomainName
+from crawler.infrastructure.scheduling.rate_policy import ConstantRatePolicy
 from crawler.infrastructure.scheduling.token_bucket import TokenBucket
 
 _logger = get_logger(__name__)
@@ -90,21 +93,43 @@ class PolitenessController:
     the next domain becomes eligible and leaves waiting to the caller.
     """
 
-    __slots__ = ("_capacity", "_clock", "_default_rate", "_dispatch_counter", "_states")
+    __slots__ = ("_capacity", "_clock", "_dispatch_counter", "_rate_policy", "_states")
 
-    def __init__(self, config: RateLimiterConfig, *, clock: Clock) -> None:
+    def __init__(
+        self,
+        config: RateLimiterConfig,
+        *,
+        clock: Clock,
+        rate_policy: RatePolicy | None = None,
+    ) -> None:
         """Initialise the controller.
 
         Args:
-            config: Default per-domain rate and burst capacity.
+            config: Burst capacity, and the default rate when no policy is
+                supplied.
             clock: Source of the current time; never read from the system
                 clock directly.
+            rate_policy: Decides how fast each domain may be crawled.
+                Defaults to a :class:`ConstantRatePolicy` over ``config``,
+                which is what the controller did before rates were a
+                separate concern.
+
+        Note that capacity is *not* a policy concern. The policy answers
+        "how fast", which the bucket's refill rate expresses; burst capacity
+        is a property of the enforcement mechanism and stays in config.
         """
-        self._default_rate = config.default_requests_per_second
         self._capacity = float(config.burst_capacity)
         self._clock = clock
+        self._rate_policy: RatePolicy = (
+            rate_policy if rate_policy is not None else ConstantRatePolicy.from_config(config)
+        )
         self._states: dict[DomainName, DomainPolitenessState] = {}
         self._dispatch_counter = 0
+
+    @property
+    def rate_policy(self) -> RatePolicy:
+        """The policy deciding each domain's rate."""
+        return self._rate_policy
 
     @property
     def tracked_domains(self) -> int:
@@ -278,10 +303,12 @@ class PolitenessController:
             state.retry_after_until = None
 
     def set_rate(self, domain: DomainName, requests_per_second: float) -> None:
-        """Retune ``domain``'s steady-state rate, keeping its balance.
+        """Retune ``domain``'s steady-state rate directly, keeping its balance.
 
-        The seam the adaptive controller writes through; this milestone
-        never varies a rate on its own.
+        A manual override that bypasses the rate policy — useful for
+        operational intervention. A policy-driven change goes through
+        :meth:`record_feedback` instead, so the policy remains the authority
+        on what the rate *should* be.
 
         Raises:
             RateLimiterError: If the rate is not positive.
@@ -289,6 +316,33 @@ class PolitenessController:
         state = self._state_for(domain)
         state.bucket.set_refill_rate(requests_per_second)
         state.requests_per_second = requests_per_second
+
+    def record_feedback(self, domain: DomainName, feedback: RateFeedback) -> None:
+        """Report an observation about ``domain`` to the rate policy.
+
+        The policy decides whether the rate changes; the controller then
+        re-syncs the bucket if it did. With the constant policy nothing ever
+        changes, so this is a no-op — the seam exists so an adaptive policy
+        needs no controller changes.
+
+        Retuning credits elapsed time at the *old* rate before switching, so
+        a rate change never retroactively reprices time already served and
+        the existing balance survives.
+        """
+        self._rate_policy.update_rate(domain, feedback)
+        state = self._state_for(domain)
+        updated = self._rate_policy.current_rate(domain)
+        if updated != state.requests_per_second:
+            state.bucket.set_refill_rate(updated)
+            state.requests_per_second = updated
+            _logger.info(
+                "domain rate changed",
+                extra={
+                    "domain": domain.value,
+                    "requests_per_second": updated,
+                    "outcome": feedback.outcome.value,
+                },
+            )
 
     def current_state(self, domain: DomainName) -> DomainPolitenessView:
         """Return an immutable view of ``domain``'s politeness state.
@@ -339,14 +393,15 @@ class PolitenessController:
     def _state_for(self, domain: DomainName) -> DomainPolitenessState:
         state = self._states.get(domain)
         if state is None:
+            rate = self._rate_policy.current_rate(domain)
             state = DomainPolitenessState(
                 domain=domain,
                 bucket=TokenBucket(
                     capacity=self._capacity,
-                    refill_rate=self._default_rate,
+                    refill_rate=rate,
                     clock=self._clock,
                 ),
-                requests_per_second=self._default_rate,
+                requests_per_second=rate,
             )
             self._states[domain] = state
         return state
@@ -408,5 +463,5 @@ class PolitenessController:
     def __repr__(self) -> str:
         return (
             f"PolitenessController(domains={len(self._states)}, "
-            f"rate={self._default_rate}, capacity={self._capacity})"
+            f"policy={self._rate_policy!r}, capacity={self._capacity})"
         )
