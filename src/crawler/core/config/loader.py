@@ -6,12 +6,13 @@ Parse failures and invariant violations both surface as
 :class:`~crawler.core.exceptions.ConfigurationError`.
 """
 
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 
 from crawler.core.config.schema import (
     ApplicationConfig,
     BloomFilterConfig,
     CrawlerConfig,
+    ForwardingConfig,
     FrontierConfig,
     HashRingConfig,
     HeartbeatConfig,
@@ -46,6 +47,7 @@ class ConfigLoader:
             http=self._load_http(),
             frontier=self._load_frontier(),
             rate_limiter=self._load_rate_limiter(),
+            forwarding=self._load_forwarding(),
             logging=self._load_logging(),
         )
 
@@ -126,6 +128,32 @@ class ConfigLoader:
             dispatch_lookahead=self._get("CRAWLER_RATE_DISPATCH_LOOKAHEAD", 32, int),
         )
 
+    def _load_forwarding(self) -> ForwardingConfig:
+        return ForwardingConfig(
+            listen_host=self._get("CRAWLER_FORWARDING_LISTEN_HOST", "127.0.0.1", str),
+            listen_port=self._get("CRAWLER_FORWARDING_LISTEN_PORT", 8900, int),
+            peers=self._get("CRAWLER_FORWARDING_PEERS", {}, _parse_peers),
+            connect_timeout_seconds=self._get(
+                "CRAWLER_FORWARDING_CONNECT_TIMEOUT_SECONDS", 2.0, float
+            ),
+            total_timeout_seconds=self._get(
+                "CRAWLER_FORWARDING_TOTAL_TIMEOUT_SECONDS", 10.0, float
+            ),
+            max_connections=self._get("CRAWLER_FORWARDING_MAX_CONNECTIONS", 64, int),
+            max_connections_per_host=self._get(
+                "CRAWLER_FORWARDING_MAX_CONNECTIONS_PER_HOST", 16, int
+            ),
+            max_envelope_bytes=self._get("CRAWLER_FORWARDING_MAX_ENVELOPE_BYTES", 64 * 1024, int),
+            seen_envelope_capacity=self._get("CRAWLER_FORWARDING_SEEN_CAPACITY", 10_000, int),
+            max_retry_attempts=self._get("CRAWLER_FORWARDING_MAX_RETRY_ATTEMPTS", 3, int),
+            retry_base_delay_seconds=self._get(
+                "CRAWLER_FORWARDING_RETRY_BASE_DELAY_SECONDS", 0.05, float
+            ),
+            retry_max_delay_seconds=self._get(
+                "CRAWLER_FORWARDING_RETRY_MAX_DELAY_SECONDS", 1.0, float
+            ),
+        )
+
     def _load_logging(self) -> LoggingConfig:
         return LoggingConfig(
             level=self._get("CRAWLER_LOG_LEVEL", "INFO", str).upper(),
@@ -149,3 +177,31 @@ class ConfigLoader:
 
 def _parse_log_format(raw: str) -> LogFormat:
     return LogFormat(raw.lower())
+
+
+def _parse_peers(raw: str) -> Mapping[str, str]:
+    """Return the ``node=url,node=url`` peer list encoded in ``raw``.
+
+    A flat string rather than a file path or JSON document: peers are a
+    handful of addresses, and keeping them an environment variable means the
+    whole configuration of a node stays in one place.
+
+    Raises:
+        ValueError: If an entry is not ``node=url``, or a node is listed
+            twice with different addresses. Surfaces as
+            :class:`ConfigurationError` through :meth:`ConfigLoader._get`.
+    """
+    peers: dict[str, str] = {}
+    for item in raw.split(","):
+        entry = item.strip()
+        if not entry:
+            continue
+        node_id, separator, base_url = entry.partition("=")
+        if not separator or not node_id.strip() or not base_url.strip():
+            raise ValueError(f"expected 'node-id=base-url' entries, got {entry!r}")
+        node_id, base_url = node_id.strip(), base_url.strip().rstrip("/")
+        previous = peers.get(node_id)
+        if previous is not None and previous != base_url:
+            raise ValueError(f"node {node_id!r} listed twice with different addresses")
+        peers[node_id] = base_url
+    return peers

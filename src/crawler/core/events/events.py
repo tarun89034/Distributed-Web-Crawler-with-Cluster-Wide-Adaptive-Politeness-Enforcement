@@ -6,7 +6,7 @@ from datetime import datetime
 from crawler.core.domain import CrawlPriority
 from crawler.core.events.base import DomainEvent
 from crawler.core.models import Heartbeat, NodeInfo, RateState
-from crawler.core.value_objects import URL, DomainName, NodeID
+from crawler.core.value_objects import URL, DomainName, EnvelopeID, NodeID
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -176,9 +176,76 @@ class RetryAfterRegistered(DomainEvent):
 class URLForwardPrepared(DomainEvent):
     """A URL owned by another node was packaged for forwarding.
 
-    Prepared, not sent: transmission belongs to the networking milestone.
+    Prepared, not sent. Preparing and transmitting stay separate events
+    because they can fail independently: an envelope is always prepared, and
+    only then does the network get a chance to lose it.
     """
 
     url: URL
     destination_node: NodeID
     priority: CrawlPriority
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class EnvelopeSent(DomainEvent):
+    """An envelope was acknowledged by the node that owns its URL.
+
+    ``duplicate`` records that the receiver had already enqueued this
+    envelope. That is still a delivery — the work is queued exactly once —
+    so it is reported here rather than raised as a failure.
+    """
+
+    envelope_id: EnvelopeID
+    destination_node: NodeID
+    url: URL
+    payload_bytes: int
+    latency_seconds: float
+    attempts: int
+    duplicate: bool = False
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class EnvelopeReceived(DomainEvent):
+    """An envelope arrived from another node and was admitted.
+
+    ``source_node`` comes from a transport header rather than the envelope,
+    so it is advisory: it identifies who sent the bytes, and nothing is
+    decided on it.
+    """
+
+    envelope_id: EnvelopeID
+    url: URL
+    payload_bytes: int
+    duplicate: bool = False
+    source_node: NodeID | None = None
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class EnvelopeRejected(DomainEvent):
+    """An incoming envelope was refused and no work was queued.
+
+    ``envelope_id`` is ``None`` when the payload could not be parsed far
+    enough to establish one, which is itself the reason for most rejections.
+    """
+
+    reason: str
+    status_code: int
+    payload_bytes: int
+    envelope_id: EnvelopeID | None = None
+    url: URL | None = None
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class EnvelopeRetried(DomainEvent):
+    """A transient failure delayed an envelope, which will be sent again.
+
+    Emitted before the wait, so the delay is visible while it is happening
+    rather than only in hindsight.
+    """
+
+    envelope_id: EnvelopeID
+    destination_node: NodeID
+    attempt: int
+    max_attempts: int
+    delay_seconds: float
+    reason: str

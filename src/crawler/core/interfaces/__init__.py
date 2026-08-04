@@ -16,6 +16,7 @@ from crawler.core.interfaces.coordination import (
 )
 from crawler.core.interfaces.crawling import Fetcher, Parser
 from crawler.core.interfaces.dispatch_gate import DispatchGate
+from crawler.core.interfaces.forwarding import EnvelopeRegistry, ForwardingTransport
 from crawler.core.interfaces.frontier import Frontier
 from crawler.core.interfaces.rate_policy import RatePolicy
 from crawler.core.interfaces.repositories import (
@@ -31,7 +32,9 @@ __all__ = [
     "BloomRepository",
     "ConfigurationProvider",
     "DispatchGate",
+    "EnvelopeRegistry",
     "Fetcher",
+    "ForwardingTransport",
     "Frontier",
     "FrontierRepository",
     "HashRing",

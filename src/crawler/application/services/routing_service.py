@@ -94,10 +94,11 @@ class RoutingService:
         """
         canonical = normalize_url(url)
         owner = self._resolver.resolve(canonical.domain)
+        discovered_at = self._clock()
         entry = QueueEntry(
             url=canonical,
             depth=depth,
-            discovered_at=self._clock(),
+            discovered_at=discovered_at,
             priority=priority,
             parent=parent,
         )
@@ -106,9 +107,14 @@ class RoutingService:
             await self._scheduler.submit(entry)
             return None
 
+        # The envelope's identity and creation time come from here rather
+        # than from the transport: they belong to the decision to forward,
+        # and a retry must re-send this same envelope rather than mint a new
+        # one the receiver would treat as different work.
         envelope = ForwardingEnvelope(
             destination_node=owner,
             entry=entry,
+            created_at=discovered_at,
             metadata=metadata if metadata is not None else {},
         )
         event = URLForwardPrepared(url=canonical, destination_node=owner, priority=priority)

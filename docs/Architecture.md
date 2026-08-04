@@ -57,6 +57,8 @@ Every boundary the crawler crosses is expressed as a **port** — a
 | `OwnershipRepository`, `HeartbeatRepository`, `FrontierRepository`, `RateRepository`, `BloomRepository` | cluster state persistence (Redis) |
 | `Fetcher` | outbound HTTP |
 | `Parser` | HTML link extraction |
+| `ForwardingTransport` | carrying an envelope to the node that owns its URL |
+| `EnvelopeRegistry` | remembering deliveries already admitted (transport idempotency) |
 | `HashRing` | consistent hashing of domains onto nodes |
 | `Scheduler` | politeness-aware dispatch of frontier entries |
 | `StatusReporter` | monitoring/status output |
@@ -285,10 +287,10 @@ local     remote
  │          │
  ↓          ↓
 SchedulerService   ForwardingEnvelope
- ↓                 (prepared, not sent)
-LocalFrontier
+ ↓                       ↓
+LocalFrontier      ForwardingTransport → the owning node's frontier
  ↓
-dispatch  →  Fetcher (later milestone)
+dispatch  →  Fetcher  →  Parser  →  discovered URLs
 ```
 
 Normalisation runs *first*, so ownership is decided on one canonical form
@@ -328,8 +330,10 @@ When a URL belongs to another node, `RoutingService` builds an immutable
 Separating *deciding to forward* from *forwarding* means the routing rules
 are exercised without a network: the tests above assert real routing
 decisions across a live hash ring with no sockets, no ports, and no
-flakiness. It also leaves the transport genuinely open — HTTP, gRPC, or a
-Redis list — without revisiting a single routing decision.
+flakiness. It also left the transport genuinely open — and when HTTP was
+chosen (see *Cross-node forwarding* below), not one routing decision had to
+be revisited: `route()` still returns an envelope, and a separate call
+delivers it.
 
 The envelope carries the whole `QueueEntry` rather than a flattened copy of
 its fields. That keeps it lossless: the receiving node can enqueue it with
@@ -843,6 +847,330 @@ value means what it says: with `max_redirects=5`, a five-hop chain succeeds
 and a six-hop chain raises. `tests/test_fetcher.py` pins both sides of that
 boundary.
 
+## Cross-node forwarding
+
+Until now a URL belonging to another node was packaged and returned. The
+envelope is now delivered. This is the milestone that makes the cluster a
+cluster: several nodes cooperating on one crawl rather than several crawlers
+sharing a hash function.
+
+```
+node A                                          node B
+──────                                          ──────
+RoutingService
+   │  owner = node B
+   ▼
+ForwardingEnvelope
+   │
+   ▼
+ForwardingService.forward()
+   │
+   ▼
+ForwardingTransport ─── port ───┐
+   │                            │
+ForwardingClient                │  POST /enqueue
+   └── EnvelopeSerializer ──────┴──────────────▶ ForwardingServer
+                                                    │
+                                                 decode
+                                                    │
+                                                    ▼
+                                          ForwardingService.accept()
+                                                    │
+                                            EnvelopeRegistry
+                                              (seen before?)
+                                                    │ no
+                                                    ▼
+                                               LocalFrontier
+```
+
+Nothing above `infrastructure` names HTTP. `RoutingService` is unchanged
+except that it now stamps the envelope's identity and creation time; it
+still opens no connection and knows nothing about a transport.
+
+### Why forwarding transports envelopes rather than URLs
+
+The obvious protocol would be "POST a URL to the node that owns it". The
+envelope is sent instead, whole, because a URL on its own is not the work
+item — it is one field of it.
+
+A `QueueEntry` carries depth, discovery time, priority, and the parent page
+it was found on. Those are not decoration: depth bounds the crawl, priority
+orders the frontier, and the parent is what makes a crawl reconstructible.
+Sending only the URL would mean the receiving node inventing values for all
+of them — depth 0, priority `NORMAL`, discovered *now* — and a URL forwarded
+at depth 5 would re-enter the cluster as a seed, defeating `max_depth`
+entirely on every cross-node hop.
+
+So the envelope is the unit, and it carries the `QueueEntry` intact rather
+than a flattened copy. That keeps the receiving node's job trivial — enqueue
+what arrived — and means there is exactly one work-item model, not one for
+local queuing and a lossy second one for the wire.
+
+The envelope adds three things the entry does not have, all of them
+transport concerns:
+
+| Field | Why it is on the envelope and not the entry |
+|---|---|
+| `envelope_id` | Identifies *this delivery*. A `QueueEntry` has no identity because it never needed one; a thing that can be retransmitted does. |
+| `destination_node` | The answer routing computed. The entry does not know where it is going, and should not. |
+| `created_at` | When it was addressed, which is distinct from when the URL was discovered. The gap between them *is* forwarding latency. |
+
+### Why ownership is still computed locally
+
+Forwarding changes nothing about how ownership is decided. `RoutingService`
+resolves the owner from the in-memory ring exactly as before — ~2 µs of
+local arithmetic, no Redis, no peer — and the transport is handed the
+conclusion.
+
+This is the same rule the Redis layer follows, applied to the network:
+**facts are shared, conclusions are computed.** Membership is a fact and
+lives in Redis. "Who owns `example.com`" is a pure function of that
+membership, so it is derived wherever it is needed and stored nowhere.
+
+Adding a network hop to that decision would undo the property that makes it
+cheap. Ownership is asked per URL; a peer round trip would put a millisecond
+in front of a microsecond on the hottest path in the crawler, and would make
+routing fail when a peer is merely slow — for URLs that node has nothing to
+do with.
+
+### Why the networking layer never computes ownership
+
+The receiver could recompute ownership on arrival and reject anything it
+decides it does not own. It deliberately does not. It checks one thing: that
+the envelope names *this* node.
+
+The difference matters because the ring is only identical across nodes while
+membership is. During a scale event it briefly is not, and the two designs
+behave very differently in that window:
+
+| | Checking the address (what this does) | Recomputing ownership |
+|---|---|---|
+| Sender and receiver agree | Accepted | Accepted |
+| Receiver's ring is momentarily stale | Accepted, crawled once | **Rejected**, and the sender's ring still says it belongs here — so it is sent again, rejected again |
+| Envelope genuinely misdirected | Rejected with `409`, permanent | Rejected |
+
+The second row is the problem: two nodes each holding a defensible answer,
+disagreeing, and turning a routine membership change into work bouncing
+between them until the rings converge. The failure would look like a
+networking fault while being a consistency fault.
+
+One question, one authority. The sender's ring decides, the receiver's
+address check catches genuine misdelivery (a stale peer address in
+configuration, most likely), and the answer to a misdirected envelope is a
+permanent `409` — deliberately in the never-retry set, because redelivering
+it to the same peer cannot produce a different result.
+
+It follows that the networking layer holds no ring, no resolver, and no hash
+function. `PeerDirectory` maps a node id to a *URL*, which is a different
+question — where a node is, rather than what it owns. Keeping them apart is
+why a node can move to a new host without a single domain changing hands.
+
+### Why transport idempotency is separate from crawl deduplication
+
+A sender times out. It cannot distinguish "the envelope never arrived" from
+"it arrived and the acknowledgement was lost" — those look identical from
+outside, and they want opposite responses. Retrying is right for the first
+and duplicates work in the second.
+
+The receiver therefore keeps a bounded set of envelope ids it has already
+admitted, and an envelope whose id it recognises is acknowledged without
+being queued again. That makes retrying safe, which is what makes the
+timeout survivable.
+
+This is emphatically **not** the Bloom filter, and merging them would be
+wrong in both directions:
+
+| | `EnvelopeRegistry` | Crawl deduplication (Bloom, later) |
+|---|---|---|
+| Key | Envelope id — one delivery | URL — one page |
+| Question | "Did I already admit this exact delivery?" | "Has this page ever been crawled, by anyone?" |
+| Scope | One node, seconds | Whole cluster, the entire crawl |
+| Storage | Bounded memory, forgetful by design | Shared, sized for the whole crawl |
+| False positives | Would silently discard real work — unacceptable | Accepted by design, at a tuned rate |
+
+A Bloom filter's false positives are harmless when the answer is "this page
+was already seen", and actively destructive when the answer is "this
+delivery was already handled" — the second would drop a distinct piece of
+forwarded work with no trace. And routing every arriving envelope through a
+shared store would put a network round trip in front of the check that
+exists to make the network safe.
+
+The consequence is worth stating plainly: **two independent discoveries of
+the same URL are two envelopes with two ids, and both are admitted.**
+Recognising them as one page is the Bloom filter's job, at its own layer.
+Transport idempotency only ever collapses redeliveries of one envelope.
+
+**Why a bounded in-memory cache is sufficient.** The window that has to be
+covered is the sender's retry budget — a few attempts over at most a few
+seconds of backoff. Nothing redelivers an envelope after that, so anything
+older can be forgotten. The memory requirement is therefore a function of
+*throughput over seconds*, not of crawl size: the default of 10,000 ids
+covers seconds of forwarding at any rate this crawler reaches. A duplicate
+that somehow arrives after eviction is enqueued again, costing one redundant
+fetch — never a lost URL, never a corrupted queue. That is the cost of the
+bound, and it is bounded too.
+
+Recency is refreshed on a repeat sighting rather than left to age out: a
+sender still retrying is the strongest available evidence that this is
+exactly the id worth keeping.
+
+**Recording an id is a claim, and a failed claim is withdrawn.** The id is
+registered *before* the entry is enqueued, because checking and recording
+have to be one step or two concurrent redeliveries could both observe "not
+seen". But recording it asserts that this node took responsibility for the
+envelope, and if the frontier then refuses it — a full frontier answers
+`503` — that assertion is false. The registry is therefore rolled back on a
+failed admission. Without that, the sequence is a silent data loss: refused
+with `503`, sender retries, receiver recognises the id, answers `202
+duplicate` for work it never queued, and the URL is gone. Both halves are
+pinned by tests that fail if the rollback is removed.
+
+### One endpoint, and statuses that mean something
+
+The server exposes `POST /enqueue` and nothing else. Every outcome is an
+HTTP status chosen so the sender's retry policy does the right thing without
+parsing a message:
+
+| Status | Meaning | Sender |
+|---|---|---|
+| `202 Accepted` | Queued, or already queued | Done |
+| `400 Bad Request` | Not a valid envelope | Permanent failure |
+| `409 Conflict` | Addressed to a different node | Permanent failure |
+| `413 Too Large` | Over the configured body cap | Permanent failure |
+| `503 Unavailable` | Frontier is full | Retried with backoff |
+
+`202` rather than `200` or `201`: the node has taken responsibility for the
+URL but has not crawled it. Accepted is precisely what happened.
+
+A duplicate answers `202` as well, with `"status": "duplicate"` in the body.
+This is load-bearing — answering `409` would make a *successful* delivery
+look like a failure and provoke retries of an envelope that is already
+queued.
+
+`503` for a full frontier is the interesting one. Backpressure is not a
+failure: the node is healthy and simply full. Putting it in the retryable
+set means the envelope waits in the sender's memory and is delivered when
+there is room, rather than being dropped by a receiver that could not hold
+it. The frontier's existing refusal to silently discard a URL now extends
+across the network.
+
+### What is retried, and what is never
+
+Retrying is decided by the *exception type*, not by a predicate over status
+codes that a caller could forget to consult:
+
+```
+NetworkError
+ └── ForwardingError                  (base; also: no address configured)
+      ├── ForwardingUnavailableError  ← the only thing retried
+      │    └── ForwardingTimeoutError
+      ├── EnvelopeRejectedError       (the peer said no, permanently)
+      └── EnvelopeFormatError         (the bytes are not an envelope)
+```
+
+`400`, `404`, and `409` are never retried: the payload will not parse, the
+peer has no enqueue endpoint, or the envelope is addressed elsewhere.
+Repeating the request cannot change any of those answers, and retrying only
+delays the error while consuming the receiver's capacity. A status the
+crawler does not recognise is also treated as permanent — retrying an
+unknown answer is a guess, and the safe guess is to stop and say so.
+
+A missing peer address is likewise permanent. It is a deployment gap, and
+turning it into three backed-off attempts would convert a clear
+configuration error into a slower, vaguer one.
+
+The retry *policy* is the existing `RetryPolicy` — the same attempt bounds,
+exponential backoff, and full jitter the Redis layer uses, imported rather
+than restated so there is one backoff schedule in the codebase rather than
+two that can drift. What is not shared is the loop around it, because a
+retry loop is defined by the exceptions it catches and the error it finally
+raises; the Redis loop catches `RedisError` and raises `PersistenceError`,
+and letting a persistence exception escape the forwarding path would defeat
+the point of translating transport errors at all.
+
+Full jitter matters more here than it does for Redis. Nodes fail together
+and recover together, and a cluster that retried in lockstep would deliver
+its entire backlog to a just-restarted peer simultaneously.
+
+### Serialization
+
+Envelopes travel as the same versioned JSON the coordination store uses:
+compact, sorted keys, a `v` field on every payload, readers that reject
+versions they do not recognise, and timestamps that must be timezone-aware
+to be encoded at all. The schema version is imported from the persistence
+codec rather than restated, so a cluster speaks one payload version whether
+bytes are being stored or transmitted — and a mixed-version cluster is
+detectable from a single number.
+
+JSON rather than pickle, for the same reason as the store, only more so:
+these bytes arrive from another machine over a socket and must never be able
+to execute code on load. Every field is validated before a model is
+constructed, and the value objects validate again on construction — a
+payload from a peer is untrusted input, and may be truncated, from a newer
+release, or not an envelope at all.
+
+What differs from the store's codec is the exception raised. A malformed
+envelope is a transport fault that the receiver has to answer with a status
+code; raising `PersistenceError` would have the enqueue endpoint reporting a
+database problem for a bad request, on a path that touches no store.
+
+### Ports and error translation
+
+Two ports were added, and both are deliberately silent about transport:
+
+| Port | Boundary |
+|---|---|
+| `ForwardingTransport` | Carrying an envelope to its owning node |
+| `EnvelopeRegistry` | Remembering deliveries already admitted |
+
+`EnvelopeRegistry` is **synchronous**, unlike every repository port. That is
+the whole point: transport idempotency must not put a network round trip in
+front of each arriving envelope. Its `register` both checks and records in
+one call, because splitting it into a query and an update would let two
+envelopes arriving concurrently both observe "not seen" before either
+recorded itself — exactly the double-enqueue it exists to prevent.
+
+No `aiohttp` exception and no HTTP status escapes `infrastructure/network`,
+the same rule the Redis and fetching layers follow, for the same reason: if
+application code caught `aiohttp.ClientError`, the port would be a fiction
+and swapping HTTP for a queue would break every call site. And as in the
+fetcher, `asyncio.CancelledError` is **not** translated — it is a
+`BaseException` and the `except` clauses name concrete client errors, so a
+cancelled forward unwinds rather than being logged as a failure and
+swallowed.
+
+### Connection pooling and lifecycle
+
+One `ClientSession` is shared across every peer. Forwarding is exactly the
+workload pooling exists for — repeated small requests to a fixed, small set
+of hosts — so without a pool each envelope would pay a fresh TCP handshake
+to a node it just spoke to.
+
+The client and server are built lazily at the composition root and closed in
+a deliberate order: **server first, then client.** A node should finish
+answering the envelopes already in flight before it gives up the ability to
+say so, and closing the outbound pool first would leave those handlers
+unable to complete.
+
+### Measured cost
+
+Two nodes on loopback, so these are serialization and request-handling
+costs rather than anyone's network:
+
+| | Result |
+|---|---|
+| Encode / decode one envelope | 6.9 µs / 10.9 µs, ~299 bytes on the wire |
+| 1,000 forwarded, sequential | 0.38 ms each, ~2,600 envelopes/s |
+| 1,000 forwarded, 64 concurrent | 299 ms wall, ~3,350 envelopes/s |
+| 10,000 forwarded, 64 concurrent | 2.76 s wall, ~3,620 envelopes/s |
+| 1,000 duplicates | 0.39 ms each, none re-enqueued |
+
+Throughput holds flat from 1,000 to 10,000 envelopes, which is the property
+worth having: the receiver's duplicate check is a dictionary lookup and the
+frontier insert is O(1), so neither degrades with volume. A duplicate costs
+the same as a first delivery and skips the frontier entirely, so a retry
+storm takes the cheap path.
+
 ## The Redis coordination layer
 
 Redis is a **coordination store**, not a database of record and not a
@@ -1027,6 +1355,7 @@ Each subsequent milestone fills in a hole that already has a shape:
 | Adaptive rate control (AIMD) | `infrastructure/scheduling` | `RatePolicy` | none — replaces `ConstantRatePolicy` |
 | ~~HTTP fetching~~ ✅ | `infrastructure/http` | `Fetcher` | `FetchResult` extended, `HttpConfig`, fetch events |
 | ~~HTML parsing & link extraction~~ ✅ | `infrastructure/http` | `Parser` | `ParseResult` model, `RobotsDirective`, parse events |
+| ~~Cross-node forwarding~~ ✅ | `infrastructure/network` | `ForwardingTransport`, `EnvelopeRegistry` | `EnvelopeID`, `ForwardingReceipt`, envelope gains identity and creation time, `ForwardingConfig`, forwarding errors and events |
 | Status/monitoring | `presentation/status` | `StatusReporter` | none (ring visualization already landed here) |
 | Event dispatcher | `infrastructure/messaging` | consumes `core.events` | none |
 

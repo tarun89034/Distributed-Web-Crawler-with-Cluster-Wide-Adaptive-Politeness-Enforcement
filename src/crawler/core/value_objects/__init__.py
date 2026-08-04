@@ -6,11 +6,13 @@ invalid state — constructing one either succeeds with a valid value or raises
 """
 
 from crawler.core.value_objects.domain_name import DomainName
+from crawler.core.value_objects.envelope_id import EnvelopeID
 from crawler.core.value_objects.node_id import NodeID
 from crawler.core.value_objects.url import URL
 
 __all__ = [
     "URL",
     "DomainName",
+    "EnvelopeID",
     "NodeID",
 ]

@@ -3,13 +3,14 @@
 A horizontally scalable web crawler coordinated through Redis, consistent
 hashing, and per-domain rate limiting.
 
-**Status: Milestone 7 — HTML parsing.** A discovered URL is normalised,
-routed to its owning node, queued in a bounded local frontier, ordered by
-priority with deterministic ageing, gated by a per-domain token bucket,
-fetched over HTTP, and now **parsed into discovered URLs**. The loop is
-closed except for the decisions that keep it bounded: deduplication,
-adaptive rates, and failure recovery are still to come. See
-[docs/Architecture.md](docs/Architecture.md) for the design.
+**Status: Milestone 8 — cross-node forwarding.** A discovered URL is
+normalised, routed to its owning node, queued in a bounded local frontier,
+ordered by priority with deterministic ageing, gated by a per-domain token
+bucket, fetched over HTTP, and parsed into discovered URLs. URLs owned by
+*another* node are now **delivered to it** rather than merely packaged, so
+several nodes cooperate on one crawl. What remains are the decisions that
+keep the loop bounded: deduplication, adaptive rates, and failure recovery.
+See [docs/Architecture.md](docs/Architecture.md) for the design.
 
 ## The pipeline
 
@@ -20,16 +21,65 @@ URL discovered → normalise → resolve owner (local ring)
                      local                   remote
                         ↓                       ↓
                  LocalFrontier          ForwardingEnvelope
-                        ↓                (prepared, not sent)
-        inspect → decide → consume
+                        ↓                       ↓
+        inspect → decide → consume      ForwardingTransport
+                        ↓                       ↓
+            dispatch → FetchContext      POST /enqueue on the owner
+                        ↓                       ↓
+                     Fetcher              that node's LocalFrontier
                         ↓
-            dispatch → FetchContext → Fetcher → FetchResult (raw bytes)
-                                                    ↓
-                                                 Parser → ParseResult
-                                                    ↓
-                                          discovered URLs (back to routing,
-                                          once dedup lands)
+                 FetchResult (raw bytes)
+                        ↓
+                     Parser → ParseResult
+                        ↓
+              discovered URLs (back to routing, once dedup lands)
 ```
+
+## Cooperating nodes
+
+`RoutingService` decides *that* a URL belongs elsewhere; the networking layer
+decides *how* it gets there. Routing still opens no connection — it returns
+an envelope, and a separate call delivers it — so ordering and ownership stay
+testable without a socket.
+
+The envelope carries the whole `QueueEntry`, not just its URL. Depth,
+priority, discovery time, and parent all survive the hop; sending only a URL
+would make every cross-node forward re-enter the cluster as a fresh seed and
+defeat `max_depth` entirely.
+
+**Ownership is never recomputed on arrival.** The receiver checks only that
+the envelope names it — a misdelivery guard, answered with a permanent `409`.
+Recomputing would give the cluster two authorities on one question, and during
+a membership change they would disagree and bounce work between nodes.
+
+Every outcome is a status the sender's retry policy can act on without
+parsing a message:
+
+| Status | Meaning | Sender |
+|---|---|---|
+| `202` | Queued, or already queued | Done |
+| `400` / `404` / `409` | Malformed, no endpoint, wrong node | Permanent failure, never retried |
+| `413` | Over the body cap | Permanent failure |
+| `503` | Frontier full | Retried with backoff |
+
+`503` is backpressure, not failure: the envelope waits in the sender's memory
+rather than being dropped by a receiver that could not hold it.
+
+**Transport idempotency is not crawl deduplication.** A timeout cannot
+distinguish "never arrived" from "arrived, acknowledgement lost", so a retry
+re-sends the *same* envelope — same `EnvelopeID` — and the receiver keeps a
+bounded LRU of ids it has already admitted. That covers the sender's retry
+budget, which is seconds, so 10,000 ids is ample regardless of crawl size.
+Two independent discoveries of one URL are two envelopes with two ids and
+*both* are admitted; collapsing those is the Bloom filter's job, at its own
+layer. A Bloom filter's false positives are harmless for a seen URL and would
+silently destroy a distinct piece of forwarded work.
+
+No `aiohttp` exception and no HTTP status escapes `infrastructure/network` —
+the same rule the Redis and fetching layers follow. Retrying is decided by
+exception type (`ForwardingUnavailableError`) rather than a status predicate a
+caller could forget to consult, and the backoff is the existing `RetryPolicy`,
+imported rather than restated.
 
 The parser answers the encoding question the fetcher deliberately left open
 — `Content-Type` charset, then `<meta charset>`, then a BOM, then UTF-8 —
@@ -188,6 +238,18 @@ Benchmark the parser (100 and 1000 pages, 50 links each):
 uv run python scripts/benchmark_parser.py
 ```
 
+Benchmark forwarding (starts two nodes; 1,000 and 10,000 envelopes):
+
+```sh
+uv run python scripts/benchmark_forwarding.py
+```
+
+Measured between two nodes on loopback: encode 6.9 µs, decode 10.9 µs, ~299
+bytes per envelope; 1,000 sequential at 0.38 ms each; 10,000 concurrent at
+~3,600 envelopes/s. Throughput is flat from 1,000 to 10,000, and a recognised
+duplicate costs the same as a first delivery while skipping the frontier
+entirely.
+
 Measured: 3.2 ms per page, ~300 pages/s, ~15,500 links/s, flat from 100 to
 1,000 pages.
 
@@ -297,6 +359,15 @@ development. Key variables:
 | `CRAWLER_HTTP_MAX_CONNECTIONS` | `100` | Total pooled connections |
 | `CRAWLER_HTTP_MAX_CONNECTIONS_PER_HOST` | `8` | Pooled connections to any one host |
 | `CRAWLER_HTTP_MAX_RESPONSE_BYTES` | `10485760` | Largest body accepted, after decompression |
+| `CRAWLER_FORWARDING_LISTEN_HOST` / `..._PORT` | `127.0.0.1` / `8900` | Where the `/enqueue` endpoint binds; loopback by default, so exposing a node to the cluster is deliberate |
+| `CRAWLER_FORWARDING_PEERS` | *(empty)* | `node-a=http://host:8900,node-b=…` — static peer addresses; a node with no address for a destination fails with "no address configured" rather than guessing |
+| `CRAWLER_FORWARDING_CONNECT_TIMEOUT_SECONDS` | `2.0` | Budget for connecting to a peer |
+| `CRAWLER_FORWARDING_TOTAL_TIMEOUT_SECONDS` | `10.0` | Budget for one forwarding attempt |
+| `CRAWLER_FORWARDING_MAX_CONNECTIONS` / `..._PER_HOST` | `64` / `16` | Pooled connections to peers |
+| `CRAWLER_FORWARDING_MAX_ENVELOPE_BYTES` | `65536` | Largest accepted request body |
+| `CRAWLER_FORWARDING_SEEN_CAPACITY` | `10000` | Envelope ids retained for duplicate suppression |
+| `CRAWLER_FORWARDING_MAX_RETRY_ATTEMPTS` | `3` | Attempts per transient forwarding failure |
+| `CRAWLER_FORWARDING_RETRY_BASE_DELAY_SECONDS` / `..._MAX_...` | `0.05` / `1.0` | Backoff, doubling and capped, with full jitter |
 | `CRAWLER_LOG_LEVEL` / `CRAWLER_LOG_FORMAT` | `INFO` / `json` | Structured logging |
 
 The full set, with validation rules, lives in
@@ -318,6 +389,9 @@ src/crawler/
     http/          AiohttpFetcher + HttpSessionProvider (async fetching
                    with a pooled session), BeautifulSoupParser + encoding
                    detection (bytes → discovered URLs)
+    network/       ForwardingClient + ForwardingServer (one POST /enqueue
+                   endpoint), EnvelopeSerializer, PeerDirectory,
+                   BoundedEnvelopeRegistry (transport idempotency)
     messaging/     filled in by later milestones
   presentation/
     cli/           `crawler` console script

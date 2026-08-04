@@ -1,4 +1,6 @@
-"""Tests for the composition root's wiring of the Redis layer."""
+"""Tests for the composition root's wiring of the Redis and network layers."""
+
+from datetime import UTC, datetime
 
 import pytest
 
@@ -11,11 +13,19 @@ from crawler.core.config import (
 from crawler.core.exceptions import ConfigurationError
 from crawler.core.interfaces import (
     ConfigurationProvider,
+    EnvelopeRegistry,
+    ForwardingTransport,
     HeartbeatRepository,
     RateRepository,
     RingMembershipRepository,
 )
-from crawler.core.value_objects import DomainName, NodeID
+from crawler.core.models import ForwardingEnvelope, QueueEntry
+from crawler.core.value_objects import URL, DomainName, EnvelopeID, NodeID
+from crawler.infrastructure.network import (
+    BoundedEnvelopeRegistry,
+    EnvelopeSerializer,
+    ForwardingClient,
+)
 from crawler.infrastructure.persistence import (
     RedisConnectionProvider,
     RedisHeartbeatRepository,
@@ -150,6 +160,80 @@ class TestLazyRedisConstruction:
         async with a_root() as root:
             provider = root.redis
         assert await provider.health_check() is False
+
+
+class TestForwardingWiring:
+    async def test_forwarding_is_exposed_through_its_ports(self) -> None:
+        async with a_root(CRAWLER_FORWARDING_PEERS="node-b=http://127.0.0.1:8900") as root:
+            transport: ForwardingTransport = root.forwarding_transport
+            registry: EnvelopeRegistry = root.envelope_registry
+            assert isinstance(transport, ForwardingClient)
+            assert isinstance(registry, BoundedEnvelopeRegistry)
+            assert root.forwarding_service.local_node_id == root.local_node_id
+
+    async def test_building_the_root_opens_no_pool_and_binds_no_socket(self) -> None:
+        # A node that never forwards should pay for neither.
+        root = a_root()
+        try:
+            assert root._forwarding_client is None
+            assert root._forwarding_server is None
+        finally:
+            await root.aclose()
+
+    async def test_the_client_and_server_are_cached(self) -> None:
+        async with a_root() as root:
+            assert root.forwarding_client is root.forwarding_client
+            assert root.forwarding_server is root.forwarding_server
+            assert root.forwarding_service is root.forwarding_service
+
+    async def test_the_serializer_is_shared_by_both_sides(self) -> None:
+        # One codec per process, so the two directions cannot drift onto
+        # different wire formats.
+        async with a_root() as root:
+            assert root.envelope_serializer is root.envelope_serializer
+            assert isinstance(root.envelope_serializer, EnvelopeSerializer)
+
+    async def test_the_registry_is_sized_from_configuration(self) -> None:
+        async with a_root(CRAWLER_FORWARDING_SEEN_CAPACITY="7") as root:
+            assert root.envelope_registry.size == 0
+            for _ in range(20):
+                root.envelope_registry.register(EnvelopeID.generate())
+            assert root.envelope_registry.size == 7
+
+    async def test_peers_come_from_configuration(self) -> None:
+        async with a_root(CRAWLER_FORWARDING_PEERS="node-b=http://10.0.0.2:8900") as root:
+            assert root.forwarding_client.peers.knows(NodeID("node-b")) is True
+            assert root.forwarding_client.peers.knows(NodeID("node-z")) is False
+
+    async def test_building_the_server_binds_nothing_until_started(self) -> None:
+        async with a_root() as root:
+            assert root.forwarding_server.running is False
+
+    async def test_closing_the_root_releases_the_endpoint(self) -> None:
+        root = a_root(CRAWLER_FORWARDING_LISTEN_PORT="0")
+        server = root.forwarding_server
+        await server.start()
+        assert server.running is True
+        await root.aclose()
+        assert server.running is False
+
+    async def test_an_admitted_envelope_reaches_the_wired_frontier(self) -> None:
+        # End to end through the real object graph: the composition root's
+        # forwarding service and its scheduler share one frontier.
+        async with a_root(CRAWLER_NODE_ID="node-local") as root:
+            envelope = ForwardingEnvelope(
+                destination_node=root.local_node_id,
+                entry=QueueEntry(
+                    url=URL("https://example.com/wired"),
+                    depth=0,
+                    discovered_at=datetime(2026, 8, 4, tzinfo=UTC),
+                ),
+                created_at=datetime(2026, 8, 4, tzinfo=UTC),
+            )
+
+            assert await root.forwarding_service.accept(envelope) is True
+            assert await root.forwarding_service.accept(envelope) is False
+            assert await root.frontier.size() == 1
 
 
 class TestOwnershipIndependenceFromRedis:

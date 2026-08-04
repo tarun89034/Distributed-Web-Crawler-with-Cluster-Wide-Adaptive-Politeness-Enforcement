@@ -8,7 +8,12 @@ them to the application services.
 
 from typing import final
 
-from crawler.application.services import OwnershipService, RoutingService, SchedulerService
+from crawler.application.services import (
+    ForwardingService,
+    OwnershipService,
+    RoutingService,
+    SchedulerService,
+)
 from crawler.core.clock import system_clock
 from crawler.core.config import (
     ApplicationConfig,
@@ -18,7 +23,9 @@ from crawler.core.config import (
 )
 from crawler.core.interfaces import (
     ConfigurationProvider,
+    EnvelopeRegistry,
     Fetcher,
+    ForwardingTransport,
     HeartbeatRepository,
     Parser,
     RatePolicy,
@@ -32,6 +39,12 @@ from crawler.infrastructure.http import (
     AiohttpFetcher,
     BeautifulSoupParser,
     HttpSessionProvider,
+)
+from crawler.infrastructure.network import (
+    BoundedEnvelopeRegistry,
+    EnvelopeSerializer,
+    ForwardingClient,
+    ForwardingServer,
 )
 from crawler.infrastructure.persistence import (
     RedisConnectionProvider,
@@ -61,7 +74,12 @@ class CompositionRoot:
 
     __slots__ = (
         "_config",
+        "_envelope_registry",
+        "_envelope_serializer",
         "_fetcher",
+        "_forwarding_client",
+        "_forwarding_server",
+        "_forwarding_service",
         "_frontier",
         "_hash_ring",
         "_heartbeat_repository",
@@ -112,10 +130,22 @@ class CompositionRoot:
             self._ownership_resolver, self._scheduler_service, self._local_node_id
         )
 
+        # Transport idempotency is pure in-memory state, so unlike the client
+        # and server it costs nothing to build eagerly.
+        self._envelope_serializer = EnvelopeSerializer()
+        self._envelope_registry = BoundedEnvelopeRegistry(config.forwarding.seen_envelope_capacity)
+
         # Like Redis, the HTTP session is a resource acquisition and is
         # deferred until something actually fetches.
         self._http: HttpSessionProvider | None = None
         self._fetcher: AiohttpFetcher | None = None
+
+        # The forwarding client opens a pool and the server binds a socket,
+        # so both wait until something actually forwards. A node that only
+        # crawls what it owns never opens either.
+        self._forwarding_client: ForwardingClient | None = None
+        self._forwarding_service: ForwardingService | None = None
+        self._forwarding_server: ForwardingServer | None = None
 
         self._redis: RedisConnectionProvider | None = None
         self._heartbeat_repository: RedisHeartbeatRepository | None = None
@@ -180,6 +210,69 @@ class CompositionRoot:
     def retry_policy(self) -> RetryPolicy:
         """Backoff bounds applied to transient Redis failures."""
         return self._retry_policy
+
+    @property
+    def envelope_serializer(self) -> EnvelopeSerializer:
+        """Wire codec shared by the forwarding client and server."""
+        return self._envelope_serializer
+
+    @property
+    def envelope_registry(self) -> EnvelopeRegistry:
+        """Records envelopes already admitted, so a redelivery is not requeued.
+
+        Annotated with the port: nothing above infrastructure depends on the
+        cache being an in-memory LRU rather than something else.
+        """
+        return self._envelope_registry
+
+    @property
+    def forwarding_client(self) -> ForwardingClient:
+        """The peer HTTP client, created with its pool on first access."""
+        if self._forwarding_client is None:
+            self._forwarding_client = ForwardingClient.from_config(
+                self._config.forwarding,
+                self._config.crawler,
+                self._local_node_id,
+                serializer=self._envelope_serializer,
+            )
+        return self._forwarding_client
+
+    @property
+    def forwarding_transport(self) -> ForwardingTransport:
+        """Carries envelopes to their owning node.
+
+        Annotated with the port: nothing above infrastructure sees aiohttp,
+        which is what would have to change for a queue-based transport.
+        """
+        return self.forwarding_client
+
+    @property
+    def forwarding_service(self) -> ForwardingService:
+        """Application service for sending and admitting envelopes."""
+        if self._forwarding_service is None:
+            self._forwarding_service = ForwardingService(
+                self.forwarding_transport,
+                self._envelope_registry,
+                self._scheduler_service,
+                self._local_node_id,
+            )
+        return self._forwarding_service
+
+    @property
+    def forwarding_server(self) -> ForwardingServer:
+        """The inbound enqueue endpoint, built on first access but not started.
+
+        Building it binds nothing; :meth:`ForwardingServer.start` does. A
+        process that never serves peers therefore never opens a socket.
+        """
+        if self._forwarding_server is None:
+            self._forwarding_server = ForwardingServer(
+                self.forwarding_service,
+                self._config.forwarding,
+                self._local_node_id,
+                serializer=self._envelope_serializer,
+            )
+        return self._forwarding_server
 
     @property
     def http(self) -> HttpSessionProvider:
@@ -253,7 +346,16 @@ class CompositionRoot:
         """Release every resource the root owns.
 
         Idempotent, and a no-op for resources that were never acquired.
+
+        The server is stopped before the client: a node should finish
+        answering the envelopes already in flight before it gives up the
+        ability to say so, and closing the outbound pool first would leave
+        those handlers unable to complete.
         """
+        if self._forwarding_server is not None:
+            await self._forwarding_server.aclose()
+        if self._forwarding_client is not None:
+            await self._forwarding_client.aclose()
         if self._http is not None:
             await self._http.aclose()
         if self._redis is not None:

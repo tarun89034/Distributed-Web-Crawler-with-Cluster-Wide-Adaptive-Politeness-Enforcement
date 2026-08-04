@@ -7,8 +7,10 @@ example ``NodeID``) happens at the composition root, keeping configuration
 independent of the domain model.
 """
 
-from dataclasses import dataclass
+from collections.abc import Mapping
+from dataclasses import dataclass, field
 from enum import StrEnum
+from types import MappingProxyType
 
 from crawler.core.exceptions import ConfigurationError
 
@@ -324,6 +326,110 @@ class RateLimiterConfig:
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
+class ForwardingConfig:
+    """Cross-node envelope transport: where to listen, and where peers are.
+
+    Attributes:
+        listen_host: Interface the enqueue endpoint binds to. Defaults to
+            loopback: a node that accepts work from the cluster should be
+            exposed deliberately, not by leaving a default in place.
+        listen_port: Port the enqueue endpoint binds to. ``0`` asks the OS
+            for a free one, which is what the tests use.
+        peers: Node identifier to base URL, for every node this one may
+            forward to. Static configuration by design — service discovery is
+            a separate concern, and a node that cannot reach a peer should
+            fail with "no address configured", not silently guess one.
+        connect_timeout_seconds: Budget for establishing a connection to a
+            peer.
+        total_timeout_seconds: Budget for one whole forwarding attempt. The
+            retry budget multiplies this, so it bounds an attempt rather than
+            the operation.
+        max_connections: Total pooled connections across all peers.
+        max_connections_per_host: Pooled connections to any single peer.
+        max_envelope_bytes: Largest request body the endpoint accepts. An
+            envelope is one URL and its metadata, so this is small by nature;
+            anything larger is a bug or an attack, not a big crawl.
+        seen_envelope_capacity: How many recently admitted envelope ids the
+            receiver retains for duplicate suppression. Bounded on purpose:
+            this is transport idempotency, which only has to outlive a
+            sender's retry budget.
+        max_retry_attempts: Total attempts per envelope, including the first.
+            ``1`` disables retrying.
+        retry_base_delay_seconds: Delay before the first retry; doubles on
+            each subsequent attempt.
+        retry_max_delay_seconds: Ceiling applied to the backoff delay.
+    """
+
+    listen_host: str
+    listen_port: int
+    connect_timeout_seconds: float
+    total_timeout_seconds: float
+    max_connections: int
+    max_connections_per_host: int
+    max_envelope_bytes: int
+    seen_envelope_capacity: int
+    max_retry_attempts: int
+    retry_base_delay_seconds: float
+    retry_max_delay_seconds: float
+    peers: Mapping[str, str] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        _require(bool(self.listen_host), "forwarding listen_host must not be empty")
+        _require(
+            0 <= self.listen_port <= 65535,
+            f"forwarding listen_port must be in 0..65535, got {self.listen_port}",
+        )
+        for node_id, base_url in self.peers.items():
+            _require(bool(node_id), "forwarding peer node id must not be empty")
+            _require(
+                base_url.startswith(("http://", "https://")),
+                f"forwarding peer {node_id!r} must have an http(s) base url, got {base_url!r}",
+            )
+        _require(
+            self.connect_timeout_seconds > 0,
+            f"forwarding connect_timeout_seconds must be > 0, got {self.connect_timeout_seconds}",
+        )
+        _require(
+            self.total_timeout_seconds >= self.connect_timeout_seconds,
+            "forwarding total_timeout_seconds must be >= connect_timeout_seconds "
+            f"({self.total_timeout_seconds} < {self.connect_timeout_seconds})",
+        )
+        _require(
+            self.max_connections >= 1,
+            f"forwarding max_connections must be >= 1, got {self.max_connections}",
+        )
+        _require(
+            1 <= self.max_connections_per_host <= self.max_connections,
+            "forwarding max_connections_per_host must be in 1..max_connections "
+            f"({self.max_connections_per_host} vs {self.max_connections})",
+        )
+        _require(
+            self.max_envelope_bytes >= 1,
+            f"forwarding max_envelope_bytes must be >= 1, got {self.max_envelope_bytes}",
+        )
+        _require(
+            self.seen_envelope_capacity >= 1,
+            f"forwarding seen_envelope_capacity must be >= 1, got {self.seen_envelope_capacity}",
+        )
+        _require(
+            self.max_retry_attempts >= 1,
+            f"forwarding max_retry_attempts must be >= 1, got {self.max_retry_attempts}",
+        )
+        _require(
+            self.retry_base_delay_seconds > 0,
+            f"forwarding retry_base_delay_seconds must be > 0, got {self.retry_base_delay_seconds}",
+        )
+        _require(
+            self.retry_max_delay_seconds >= self.retry_base_delay_seconds,
+            "forwarding retry_max_delay_seconds must be >= retry_base_delay_seconds "
+            f"({self.retry_max_delay_seconds} < {self.retry_base_delay_seconds})",
+        )
+        # Wrapped on construction so the section is immutable whatever the
+        # loader passed in, matching the models' treatment of mappings.
+        object.__setattr__(self, "peers", MappingProxyType(dict(self.peers)))
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
 class LoggingConfig:
     """Structured-logging settings.
 
@@ -355,6 +461,7 @@ class ApplicationConfig:
         http: Outbound HTTP client settings.
         frontier: Local frontier sizing and fairness.
         rate_limiter: Per-domain politeness defaults.
+        forwarding: Cross-node envelope transport settings.
         logging: Structured-logging settings.
     """
 
@@ -366,4 +473,5 @@ class ApplicationConfig:
     http: HttpConfig
     frontier: FrontierConfig
     rate_limiter: RateLimiterConfig
+    forwarding: ForwardingConfig
     logging: LoggingConfig

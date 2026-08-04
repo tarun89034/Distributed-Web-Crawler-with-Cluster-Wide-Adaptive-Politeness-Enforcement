@@ -58,6 +58,53 @@ class ResponseTooLargeError(NetworkError):
     """
 
 
+class ForwardingError(NetworkError):
+    """Raised when an envelope could not be handed to its owning node.
+
+    A subclass of :class:`NetworkError` because that is what the failure is:
+    forwarding is one node talking to another over the network, and callers
+    that already handle network trouble should not need a second clause.
+    """
+
+
+class ForwardingUnavailableError(ForwardingError):
+    """Raised when the destination node could not be reached *this time*.
+
+    Transient by definition — a refused connection, a timeout, a ``503``
+    while the receiver's frontier is full. This is the only forwarding
+    failure the client retries, so the distinction is load-bearing rather
+    than descriptive.
+    """
+
+
+class ForwardingTimeoutError(ForwardingUnavailableError):
+    """Raised when forwarding exceeds its connect or total budget.
+
+    Notably ambiguous, and deliberately still retryable: a timeout cannot
+    distinguish "never arrived" from "arrived, acknowledgement lost". The
+    receiver's envelope-id check is what makes retrying it safe.
+    """
+
+
+class EnvelopeRejectedError(ForwardingError):
+    """Raised when the destination refused an envelope permanently.
+
+    A malformed payload, an unknown schema version, or an envelope addressed
+    to a different node. Retrying cannot change any of those answers, so this
+    is never retried — the send fails immediately and loudly.
+    """
+
+
+class EnvelopeFormatError(ForwardingError):
+    """Raised when an envelope cannot be encoded or decoded.
+
+    Raised by the serializer on both sides of the wire: locally when a value
+    cannot be represented, and on arrival when a payload is not a valid
+    envelope. Permanent, like :class:`EnvelopeRejectedError`, but distinct
+    from it — this one is a fault in the bytes, not a verdict from a peer.
+    """
+
+
 class HashRingError(CrawlerError):
     """Raised when the consistent-hash ring cannot answer a query."""
 

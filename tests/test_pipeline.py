@@ -15,7 +15,7 @@ from crawler.core.config import FrontierConfig
 from crawler.core.domain import CrawlPriority
 from crawler.core.exceptions import FrontierFullError, HashRingError
 from crawler.core.models import ForwardingEnvelope, QueueEntry
-from crawler.core.value_objects import URL, NodeID
+from crawler.core.value_objects import URL, EnvelopeID, NodeID
 from crawler.infrastructure.hashing import ConsistentHashRing, HashRingOwnershipResolver
 from crawler.infrastructure.scheduling import LocalFrontier
 
@@ -149,9 +149,28 @@ class TestForwardingEnvelope:
 
     def test_compares_by_value(self) -> None:
         entry = an_entry("a")
-        assert ForwardingEnvelope(destination_node=REMOTE, entry=entry) == ForwardingEnvelope(
-            destination_node=REMOTE, entry=entry
+        # Identity and creation time are part of the value, so they have to be
+        # pinned for two envelopes to be equal. That is the point of them: an
+        # envelope is a transmission unit, not a description of a URL.
+        identity = EnvelopeID.generate()
+        assert ForwardingEnvelope(
+            destination_node=REMOTE, entry=entry, envelope_id=identity, created_at=NOW
+        ) == ForwardingEnvelope(
+            destination_node=REMOTE, entry=entry, envelope_id=identity, created_at=NOW
         )
+
+    def test_each_envelope_gets_its_own_identity(self) -> None:
+        # Two envelopes for one entry are two separate pieces of work to
+        # deliver, not one delivered twice. Recognising them as the same page
+        # is crawl deduplication, at another layer entirely.
+        entry = an_entry("a")
+        first = ForwardingEnvelope(destination_node=REMOTE, entry=entry)
+        second = ForwardingEnvelope(destination_node=REMOTE, entry=entry)
+        assert first.envelope_id != second.envelope_id
+
+    def test_records_when_it_was_packaged(self) -> None:
+        envelope = ForwardingEnvelope(destination_node=REMOTE, entry=an_entry("a"), created_at=NOW)
+        assert envelope.created_at == NOW
 
 
 class TestRoutingDecision:
