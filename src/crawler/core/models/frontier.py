@@ -6,7 +6,7 @@ from datetime import datetime
 from types import MappingProxyType
 
 from crawler.core.domain import CrawlPriority
-from crawler.core.value_objects import URL
+from crawler.core.value_objects import URL, DomainName
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -26,6 +26,18 @@ class QueueEntry:
     discovered_at: datetime
     priority: CrawlPriority = CrawlPriority.NORMAL
     parent: URL | None = None
+
+    @property
+    def domain(self) -> DomainName:
+        """The domain this entry belongs to, derived from :attr:`url`.
+
+        Computed rather than stored: a second field would be redundant state
+        that could drift from the URL, and the entry must stay immutable.
+        Callers that read this per dispatch should hold the result — see
+        :class:`~crawler.core.models.DispatchCandidate`, which carries it
+        alongside the entry so the scheduling path parses each URL once.
+        """
+        return self.url.domain
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)

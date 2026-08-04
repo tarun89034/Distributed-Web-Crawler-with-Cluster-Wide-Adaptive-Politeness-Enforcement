@@ -15,7 +15,7 @@ from crawler.core.config import FrontierConfig
 from crawler.core.domain import CrawlPriority
 from crawler.core.exceptions import FrontierFullError
 from crawler.core.logging import get_logger
-from crawler.core.models import FrontierSnapshot, QueueEntry
+from crawler.core.models import DispatchCandidate, FrontierSnapshot, QueueEntry
 
 _logger = get_logger(__name__)
 
@@ -180,6 +180,20 @@ class LocalFrontier:
         """
         selected = self._select()
         return None if selected is None else selected[1].entry
+
+    async def peek_candidate(self) -> DispatchCandidate | None:
+        """Return the next entry as a :class:`DispatchCandidate`.
+
+        Selects exactly as :meth:`peek` does and advances no state, adding
+        the domain and arrival sequence a dispatch decision needs. The domain
+        is derived once here rather than on each read of the entry, keeping
+        the per-dispatch cost of a politeness lookup to a dictionary access.
+        """
+        selected = self._select()
+        if selected is None:
+            return None
+        pending = selected[1]
+        return DispatchCandidate.from_entry(pending.entry, pending.sequence)
 
     async def size(self) -> int:
         """Return the number of queued entries."""

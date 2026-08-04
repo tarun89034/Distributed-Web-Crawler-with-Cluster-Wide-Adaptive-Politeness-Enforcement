@@ -355,6 +355,59 @@ apart means:
 `SchedulerService.dispatch_next()` returns a `QueueEntry` and stops. That is
 the end of the pipeline in this milestone.
 
+### Dispatch eligibility: inspect, decide, consume
+
+Dispatch today is a single question — *which URL next?* — but it is about to
+become two:
+
+```
+  today                          after politeness
+
+Scheduling                      Scheduling      which URL next?
+    ↓                               ↓
+Dispatch                        Politeness      may it go now?
+                                    ↓
+                                Dispatch
+```
+
+The two are genuinely different questions. Ordering asks which URL *deserves*
+to go next; politeness asks whether its domain *may be contacted* yet. A URL
+can win the ordering contest and still have to wait, and when it does it must
+stay queued — not be discarded, and not be put back at the wrong position.
+
+That constraint is what shapes the abstraction: the decision has to be made
+*before* anything is removed from the frontier. So dispatch runs in three
+steps:
+
+1. **Inspect** — `Frontier.peek_candidate()` returns a `DispatchCandidate`
+   without removing it.
+2. **Decide** — `SchedulerService._decide()` returns a `DispatchDecision`.
+3. **Consume** — only an allowed decision calls `dequeue()`.
+
+Today step 2 always allows, so behaviour is identical to dequeueing
+directly; the tests in `tests/test_dispatch_abstraction.py` assert exactly
+that. The politeness controller replaces step 2 and nothing else — no caller
+signature changes, and no ordering logic is touched.
+
+**Why `DispatchCandidate` carries the domain.** Politeness is per-domain, so
+every decision needs one. Reading `entry.domain` re-parses and re-validates
+the URL each time; the frontier derives it once at inspection instead. On
+`QueueEntry` itself `domain` stays a derived property — a stored field would
+be redundant state that could drift from the URL.
+
+**Why every decision carries a reason.** Including the allowing ones: a log
+line should explain why a URL went out as readily as why it was held back,
+and "held back" will soon have several distinct causes.
+
+**One hazard to carry forward.** Steps 1 and 3 are currently separated by no
+suspension point — `peek_candidate` and `dequeue` complete synchronously
+when awaited, so no other task can interleave and the entry consumed is
+necessarily the one inspected. When `_decide` starts awaiting a token-bucket
+read, that stops being true, and concurrent dispatchers would need the
+inspect-to-consume window closed explicitly. This is noted in the
+`SchedulerService` docstring as well, because it is the kind of thing that
+is obvious now and invisible in six months.
+
 ### Starvation prevention: deterministic ageing
 
 A strict priority queue starves. If `HIGH` work arrives continuously, a
@@ -595,7 +648,7 @@ Each subsequent milestone fills in a hole that already has a shape:
 | ~~Consistent hashing~~ ✅ | `infrastructure/hashing` | `HashRing`, `OwnershipResolver` | ports refined, `VirtualNode`/`RingSnapshot` models added |
 | Heartbeats & membership | `application` + `infrastructure` | uses `HeartbeatRepository` | none |
 | Bloom filter | `infrastructure/persistence` | `BloomRepository` | none |
-| Token-bucket rate limiting | `infrastructure/scheduling` | `Scheduler`, uses `RateRepository` | none |
+| Token-bucket rate limiting | `infrastructure/scheduling` | `Scheduler`, uses `RateRepository` | none — `SchedulerService._decide` is the seam |
 | Fetching & parsing | `infrastructure/http` | `Fetcher`, `Parser` | none |
 | Status/monitoring | `presentation/status` | `StatusReporter` | none (ring visualization already landed here) |
 | Event dispatcher | `infrastructure/messaging` | consumes `core.events` | none |

@@ -7,7 +7,7 @@ port is the *scheduling* queue a single node dispatches from.
 
 from typing import Protocol
 
-from crawler.core.models import FrontierSnapshot, QueueEntry
+from crawler.core.models import DispatchCandidate, FrontierSnapshot, QueueEntry
 
 
 class Frontier(Protocol):
@@ -40,6 +40,19 @@ class Frontier(Protocol):
 
         Peeking does not advance scheduling state, so it never affects which
         entry a subsequent :meth:`dequeue` selects.
+        """
+        ...
+
+    async def peek_candidate(self) -> DispatchCandidate | None:
+        """Return the next entry as a candidate, or ``None`` if empty.
+
+        The same selection as :meth:`peek`, wrapped with the scheduling
+        context a dispatch decision needs — the domain and the arrival
+        sequence. Inspecting work without consuming it is what lets a
+        politeness check hold a rate-limited URL in the queue rather than
+        having to put it back.
+
+        Like :meth:`peek`, this advances no scheduling state.
         """
         ...
 

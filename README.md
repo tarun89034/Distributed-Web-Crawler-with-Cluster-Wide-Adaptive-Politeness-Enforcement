@@ -21,8 +21,15 @@ URL discovered → normalise → resolve owner (local ring)
                         ↓                       ↓
                  LocalFrontier          ForwardingEnvelope
                         ↓                (prepared, not sent)
+        inspect → decide → consume
+                        ↓
                     dispatch → Fetcher (later milestone)
 ```
+
+Dispatch inspects a `DispatchCandidate` without consuming it, produces a
+`DispatchDecision`, and only then removes the entry. Every candidate is
+allowed today; the per-domain politeness controller slots into the decide
+step, where a rate-limited URL can be held back while staying queued.
 
 Low-priority URLs cannot starve. The frontier ages waiting entries
 deterministically — `effective = max(HIGH, base - waited_cycles //
