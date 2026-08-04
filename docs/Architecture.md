@@ -740,10 +740,11 @@ which address the same document), and the `javascript:`, `mailto:`, `tel:`,
 `URL` value object, so non-web schemes are dropped at the boundary rather
 than by a second list.
 
-**Duplicates are preserved.** Collapsing them is deduplication, which belongs
-to the Bloom-filter milestone and must work *across* pages; doing a partial
-job here would leave the real mechanism looking redundant while catching only
-the easy cases.
+**Duplicates are preserved.** Collapsing them is deduplication, and it must
+work *across* pages, not merely within one; doing a partial job here would
+leave the real mechanism looking redundant while catching only the easy
+cases. See *Distributed deduplication* below for why the parser must not
+reach the filter itself.
 
 **`<base href>` is honoured** where present, resolved against the document
 URL if itself relative. This goes slightly beyond "resolve against
@@ -1195,6 +1196,278 @@ frontier insert is O(1), so neither degrades with volume. A duplicate costs
 the same as a first delivery and skips the frontier entirely, so a retry
 storm takes the cheap path.
 
+## Distributed deduplication
+
+This is the milestone that makes the crawl loop terminate. Parsing produces
+links; most of them point at pages the cluster has already fetched, and a
+crawler that follows them all revisits the same pages forever. Deduplication
+answers one question — *has this URL already been discovered?* — and answers
+it once for the whole cluster.
+
+```
+discovered URL
+      │
+      ▼
+DeduplicationService ── normalise ──▶ canonical URL
+      │
+      ▼
+BloomRepository (port)  ── check_and_add ──▶ already_seen: bool
+      │
+      ▼
+RedisBloomRepository
+      │
+      ├── URLFingerprinter ──▶ URLFingerprint (SHA-256)
+      │                              │
+      │                              ▼
+      ├── BloomFilter ──────▶ k bit positions
+      │
+      ▼
+ MULTI ─ GETBIT×k ─ SETBIT×k ─ EXEC     (one shared Redis bit array)
+```
+
+The service answers *new* or *not new*. It does not schedule, route, rank, or
+decide anything about depth — those belong to the scheduler, the router, and
+the crawl policy respectively. Keeping it to one question is what makes it
+safe to put in front of every discovered link.
+
+### Why the filter is probabilistic
+
+The obvious implementation is a set of seen URLs. At ten million pages that
+is gigabytes of strings, shared across every node and consulted on every
+link. The same set as a Bloom filter sized for a 0.1% error rate is **17 MiB**
+— measured at 9.6 bits per URL, independent of how long the URLs are, against
+~83 MiB for the naive set at one million URLs: a **72× reduction**.
+
+That compression is not free. The filter cannot enumerate what it holds, and
+it cannot always answer correctly. What makes it acceptable is *which*
+direction it can be wrong in:
+
+| | Possible? | Consequence |
+|---|---|---|
+| **False positive** — a new URL reported as seen | Yes, at the configured rate | One page is not crawled |
+| **False negative** — a seen URL reported as new | **No, ever** | — |
+
+Bits are only ever set, never cleared, so every bit a recorded URL set is
+still set when it is next asked about. The uncertainty is spent entirely on
+the harmless side, and that asymmetry is the whole argument. A crawler that
+occasionally skips a page is doing its job very slightly less completely; a
+crawler that re-queues pages it has already fetched does not finish.
+
+The rate is a dial, not a fact of nature. It is configuration
+(`CRAWLER_BLOOM_FALSE_POSITIVE_RATE`), and it is paid for in memory.
+
+### The sizing equations
+
+For *n* expected elements and target false-positive probability *p*:
+
+```
+m = ceil( -n * ln(p) / (ln 2)^2 )        bit array size
+k = round( (m / n) * ln 2 )              hash count
+```
+
+*m* minimises memory subject to the error target; *k* minimises the error for
+a given *m*. The optimum *k* is the value that leaves the array almost exactly
+half full at *n* insertions — more hashes set more bits and fill it faster,
+fewer leave the array underused, and the balance point is where an additional
+bit is as likely to help as to hurt. `test_optimal_k_leaves_the_array_about_
+half_full_at_capacity` asserts that property rather than assuming it.
+
+Given observed occupancy *X*, the same model inverts to report state:
+
+```
+fill        = X / m
+p_current   = fill ** k
+n_estimated = -(m / k) * ln(1 - fill)
+```
+
+`n_estimated` is an inference, not a counter. Keeping a separate count of
+insertions would create a second source of truth that could disagree with the
+bits, and the bits are what decide every answer — the same reasoning that
+keeps domain ownership computed rather than stored. Measured at one million
+insertions it reported 999,953: an error of 0.005%.
+
+**Measured against the model.** One million URLs into a filter sized for one
+million at 1%: fill 0.518 (the predicted half), measured false-positive rate
+**0.00956** against a predicted 0.01004 and a target of 0.01.
+
+### Why check-and-add must be atomic
+
+The unsafe version is two calls:
+
+```
+if not await bloom.contains(url):      # ← node A and node B both reach here
+    await bloom.add(url)               # ← both write, both crawl
+    await schedule(url)
+```
+
+This is not a rare interleaving. It is the *expected* one under the load a
+crawler generates: many nodes, many concurrent workers, and popular URLs
+linked from nearly every page on a site. Both nodes read all-zero, both
+write, both crawl. Deduplication would look correct in a single-threaded test
+and fail in production — the worst available failure mode, because the
+symptom is a slow duplication of work rather than an error anyone sees.
+
+So the port offers exactly one mutating operation, and the unsafe
+decomposition is not reachable:
+
+```python
+class BloomRepository(Protocol):
+    async def check_and_add(self, url: URL) -> bool: ...
+    async def snapshot(self) -> BloomSnapshot: ...
+```
+
+There is deliberately no `contains` and no `add`.
+`test_the_port_offers_no_unsafe_decomposition` asserts the port's method set
+exactly, so a future milestone cannot quietly add the convenience back.
+
+**How the atomicity is obtained.** The *k* `GETBIT` reads and *k* `SETBIT`
+writes run inside one `MULTI`/`EXEC` transaction. Redis executes a
+transaction without interleaving another client's commands, so the reads
+observe the state at the start of the block and the writes land at the end,
+with nothing in between. Two nodes discovering the same URL at the same
+instant see exactly one "not seen" between them —
+`test_concurrent_callers_across_repositories_see_one_acceptance` drives fifty
+concurrent calls across four repositories and asserts exactly one acceptance.
+
+A transaction rather than a Lua script, deliberately. Both are atomic, but
+`MULTI`/`EXEC` needs no script loading, no `NOSCRIPT` recovery after a
+failover, and no Lua interpreter in the test backend — so identical semantics
+run against a real server and against `fakeredis`.
+
+### Why the parser never touches the filter
+
+The parser extracts links and records duplicates *deliberately*; the
+deduplication milestone is where they are collapsed. Wiring the filter into
+the parser would be the obvious shortcut and is wrong three times over:
+
+1. **It would put a network round trip inside parsing.** Parsing is CPU-bound
+   and can move to an executor; a Redis call inside it makes that impossible
+   and couples parse latency to store latency.
+2. **It would make both untestable apart.** Parser tests run on fixture bytes
+   with no I/O at all. Filter tests run at a million insertions with no HTML.
+   Neither is possible if one calls the other.
+3. **It would conflate two decisions.** "What does this page link to?" is a
+   fact about the document. "Is this link new?" is a fact about the crawl.
+   The first is the same answer on every node forever; the second changes the
+   instant any node records the URL.
+
+So the parser returns everything it finds, including repeats, and
+`DeduplicationService` collapses them — by the same filter that spans the
+whole crawl, so a link repeated *across* pages is caught just as a link
+repeated within one is. `TestParserIndependence` asserts the parser's source
+references neither the filter nor the service.
+
+### Transport idempotency versus crawl deduplication
+
+The cluster now has two mechanisms that both prevent doing something twice,
+and they are not the same mechanism. Confusing them would break both.
+
+| | `EnvelopeRegistry` (milestone 8) | `BloomRepository` (this milestone) |
+|---|---|---|
+| Question | "Did I already admit this *delivery*?" | "Has this *page* ever been discovered?" |
+| Key | `EnvelopeID` — a transmission | `URLFingerprint` — an address |
+| Scope | One node, seconds | Whole cluster, the entire crawl |
+| Storage | Bounded in-memory LRU, forgetful by design | Shared Redis bit array, permanent |
+| Exactness | Exact — an id either was admitted or was not | Probabilistic, one-sided |
+| False positive | Would silently discard real forwarded work — unacceptable | Accepted by design at a tuned rate |
+
+The clearest way to see the difference: **two independent discoveries of the
+same URL are two envelopes with two envelope ids, and the transport admits
+both.** They are not redeliveries — nothing was retried — so transport
+idempotency has no opinion about them. It is the Bloom filter that recognises
+them as one page, at its own layer, on its own key.
+
+And the inverse: a retried envelope carries one URL that may be entirely new.
+Transport idempotency suppresses the duplicate *delivery*; the Bloom filter
+would have accepted the URL exactly once regardless.
+
+Merging them would be wrong in both directions. A Bloom filter's false
+positives are harmless for a URL already crawled and destructive for a
+distinct piece of forwarded work. And routing every arriving envelope through
+a shared store would put a network round trip in front of a check that exists
+to make the network safe.
+
+### The URL fingerprint
+
+The filter stores fingerprints, not URLs. `URLFingerprint` is a value object
+in `core` — the same treatment `NodeID`, `EnvelopeID`, and `DomainName` get —
+holding a fixed-width digest of a canonical URL.
+
+Naming it buys one specific thing. The digest is a **wire format**: every node
+must derive the same bits for the same URL, and changing the algorithm
+invalidates every bit already recorded cluster-wide. Routing the whole
+crawler through one type means moving to MurmurHash3, xxHash, or a wider
+digest is a change in one class — `Sha256UrlFingerprinter` — with one set of
+tests, rather than an edit to every component that happened to call `hashlib`
+on a URL.
+
+**Why it is not the ring's `HashFunction`.** Both compute SHA-256, and wiring
+one to the other is tempting. They answer different questions and must be
+free to diverge: `HashFunction` produces a *ring position* and needs only a
+uniform spread; `URLFingerprinter` produces an *identity* fed into a filter
+that may already hold billions of URLs. Both are wire formats, but they
+invalidate different state — swapping the ring's digest for a faster
+non-cryptographic one is a reasonable thing to want, and it must not silently
+reset every bit in the seen-URL filter as a side effect. The fingerprinter
+*uses* a `HashFunction` (so there is no duplicated hashing logic), but the
+coupling is an injected argument the composition root chooses, never
+implicit.
+
+**Double hashing.** *k* bit positions come from one digest via
+`g_i(x) = h1(x) + i * h2(x) (mod m)`, where `h1` and `h2` are the digest's two
+halves. Kirsch and Mitzenmacher showed this carries no asymptotic penalty in
+false-positive rate, and it turns *k* hash computations per URL into one:
+measured at 1.05 µs to fingerprint and 1.45 µs to place seven positions, so
+placement costs less than the single hash it replaces seven of. `h2` is
+forced odd, which rules out a zero step stacking all *k* positions on one bit.
+
+### Normalisation comes first
+
+`DeduplicationService` normalises before fingerprinting, through the *same*
+`normalize_url` the router and parser use. This is the same correctness
+requirement that appears in both of those: `example.com/a` and
+`example.com/a/` are one page, and letting them occupy two entries would have
+the cluster crawl it twice while the filter reported itself working perfectly.
+
+Normalisation is idempotent, so a caller that already canonicalised pays only
+for the parse.
+
+### What is not implemented, and why
+
+**Scalable (expanding) Bloom filters.** The filter is fixed-size. Exceeding
+its capacity does not fail — it raises the false-positive rate, and
+`BloomSnapshot.estimated_false_positive_rate` is the honest signal. Growing a
+filter in place means either rebuilding it (which cannot be done atomically
+against a live cluster) or chaining filters (which turns one round trip into
+one per generation). Neither is warranted before there is a deployment whose
+capacity was actually mis-sized.
+
+Consequently there is **no `BloomFilterExpanded` event**: a fixed-size filter
+never expands, and defining vocabulary for a behaviour that does not exist
+would be a placeholder. What does exist is a saturation signal — `snapshot()`
+logs at WARNING once the measured rate passes the configured target, because
+a saturated filter is silently discarding real URLs and nothing else would
+report it.
+
+### Measured cost
+
+One million URLs, sized for one million at a 1% target:
+
+| | Result |
+|---|---|
+| Fingerprint a URL | 1.05 µs |
+| Place *k* = 7 bit positions | 1.45 µs |
+| Insert, local array | 7.6 µs — ~131,000/s |
+| Lookup, local array | 4.0 µs — ~253,000/s |
+| Memory | 1.14 MiB — 9.6 bits/URL, **72× smaller** than the URL set |
+| Estimated insertions | 999,953 against 1,000,000 actual (0.005% error) |
+| False positive rate | 0.00956 measured, 0.01004 predicted, 0.01 target |
+
+Through Redis, each operation is one round trip carrying 2*k* bit commands,
+and that round trip dominates — which is why nothing in `check_and_add`
+consults the snapshot, and why `snapshot()`'s `BITCOUNT` is kept off the
+per-URL path entirely.
+
 ## The Redis coordination layer
 
 Redis is a **coordination store**, not a database of record and not a
@@ -1205,9 +1478,11 @@ decision-maker. It holds exactly three things:
 | `ring:nodes` | Set of **physical** node identifiers — membership only | `RedisOwnershipRepository` |
 | `heartbeat:{node_id}` | Latest liveness signal, with a TTL | `RedisHeartbeatRepository` |
 | `domain_rate:{domain}` | Token-bucket state, no TTL | `RedisRateRepository` |
+| `crawler:seen-urls` | Bit array of discovered-URL fingerprints, no TTL | `RedisBloomRepository` |
 
-Frontier and Bloom storage are deliberately absent; they arrive with their
-own milestones.
+Durable frontier storage is deliberately absent; it arrives with its own
+milestone. The seen-URL key is configuration rather than a derived name, so a
+deployment can keep separate filters per corpus.
 
 ### Why Redis stores coordination state only
 
@@ -1371,10 +1646,10 @@ Each subsequent milestone fills in a hole that already has a shape:
 |---|---|---|---|
 | ~~Redis coordination~~ ✅ | `infrastructure/persistence` | `RingMembershipRepository`, `HeartbeatRepository`, `RateRepository` | port vocabulary aligned; `HashRingConfig`/`RedisConfig` extended |
 | ~~URL execution pipeline~~ ✅ | `infrastructure/scheduling`, `application` | `Frontier` | `ForwardingEnvelope`/`FrontierSnapshot` models, `FrontierConfig`, normalisation |
-| Frontier + Bloom persistence | `infrastructure/persistence` | `FrontierRepository`, `BloomRepository` | none |
+| Frontier persistence | `infrastructure/persistence` | `FrontierRepository` | none |
 | ~~Consistent hashing~~ ✅ | `infrastructure/hashing` | `HashRing`, `OwnershipResolver` | ports refined, `VirtualNode`/`RingSnapshot` models added |
 | Heartbeats & membership | `application` + `infrastructure` | uses `HeartbeatRepository` | none |
-| Bloom filter | `infrastructure/persistence` | `BloomRepository` | none |
+| ~~Bloom filter / deduplication~~ ✅ | `infrastructure/persistence` | `BloomRepository` | `URLFingerprint`, `BloomSnapshot`, port replaced by atomic `check_and_add`, dedup events |
 | ~~Local politeness engine~~ ✅ | `infrastructure/scheduling` | `DispatchGate` | `PolitenessSnapshot` model, `Clock`, `dispatch_lookahead` |
 | Adaptive rate control (AIMD) | `infrastructure/scheduling` | `RatePolicy` | none — replaces `ConstantRatePolicy` |
 | ~~HTTP fetching~~ ✅ | `infrastructure/http` | `Fetcher` | `FetchResult` extended, `HttpConfig`, fetch events |

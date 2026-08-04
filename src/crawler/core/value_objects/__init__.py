@@ -9,10 +9,16 @@ from crawler.core.value_objects.domain_name import DomainName
 from crawler.core.value_objects.envelope_id import EnvelopeID
 from crawler.core.value_objects.node_id import NodeID
 from crawler.core.value_objects.url import URL
+from crawler.core.value_objects.url_fingerprint import (
+    FINGERPRINT_BYTES,
+    URLFingerprint,
+)
 
 __all__ = [
+    "FINGERPRINT_BYTES",
     "URL",
     "DomainName",
     "EnvelopeID",
     "NodeID",
+    "URLFingerprint",
 ]

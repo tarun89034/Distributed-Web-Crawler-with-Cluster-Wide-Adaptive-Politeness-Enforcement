@@ -9,6 +9,7 @@ them to the application services.
 from typing import final
 
 from crawler.application.services import (
+    DeduplicationService,
     ForwardingService,
     OwnershipService,
     RoutingService,
@@ -22,6 +23,7 @@ from crawler.core.config import (
     EnvironmentConfigSource,
 )
 from crawler.core.interfaces import (
+    BloomRepository,
     ConfigurationProvider,
     EnvelopeRegistry,
     Fetcher,
@@ -34,7 +36,11 @@ from crawler.core.interfaces import (
 )
 from crawler.core.logging import configure_logging
 from crawler.core.value_objects import NodeID
-from crawler.infrastructure.hashing import ConsistentHashRing, HashRingOwnershipResolver
+from crawler.infrastructure.hashing import (
+    ConsistentHashRing,
+    HashRingOwnershipResolver,
+    Sha256UrlFingerprinter,
+)
 from crawler.infrastructure.http import (
     AiohttpFetcher,
     BeautifulSoupParser,
@@ -47,6 +53,7 @@ from crawler.infrastructure.network import (
     ForwardingServer,
 )
 from crawler.infrastructure.persistence import (
+    RedisBloomRepository,
     RedisConnectionProvider,
     RedisHeartbeatRepository,
     RedisOwnershipRepository,
@@ -73,7 +80,9 @@ class CompositionRoot:
     """
 
     __slots__ = (
+        "_bloom_repository",
         "_config",
+        "_deduplication_service",
         "_envelope_registry",
         "_envelope_serializer",
         "_fetcher",
@@ -96,6 +105,7 @@ class CompositionRoot:
         "_ring_membership_repository",
         "_routing_service",
         "_scheduler_service",
+        "_url_fingerprinter",
     )
 
     def __init__(self, config: ApplicationConfig) -> None:
@@ -147,7 +157,14 @@ class CompositionRoot:
         self._forwarding_service: ForwardingService | None = None
         self._forwarding_server: ForwardingServer | None = None
 
+        # Fingerprinting is pure arithmetic with no I/O, so it is built
+        # eagerly like the ring: a wiring mistake should surface at startup,
+        # not on the first discovered URL.
+        self._url_fingerprinter = Sha256UrlFingerprinter()
+
         self._redis: RedisConnectionProvider | None = None
+        self._bloom_repository: RedisBloomRepository | None = None
+        self._deduplication_service: DeduplicationService | None = None
         self._heartbeat_repository: RedisHeartbeatRepository | None = None
         self._rate_repository: RedisRateRepository | None = None
         self._ring_membership_repository: RedisOwnershipRepository | None = None
@@ -328,6 +345,36 @@ class CompositionRoot:
         if self._rate_repository is None:
             self._rate_repository = RedisRateRepository(self.redis, self._retry_policy)
         return self._rate_repository
+
+    @property
+    def url_fingerprinter(self) -> Sha256UrlFingerprinter:
+        """Derives the identity a URL is deduplicated under."""
+        return self._url_fingerprinter
+
+    @property
+    def bloom_repository(self) -> BloomRepository:
+        """Shared seen-URL filter storage.
+
+        Every node is wired from the same ``CRAWLER_BLOOM_*`` settings, which
+        is a deployment requirement rather than a suggestion: the sizing
+        determines which bits a URL occupies, so nodes configured differently
+        would write two incompatible layouts into one array.
+        """
+        if self._bloom_repository is None:
+            self._bloom_repository = RedisBloomRepository.from_config(
+                self.redis,
+                self._retry_policy,
+                self._config.bloom_filter,
+                fingerprinter=self._url_fingerprinter,
+            )
+        return self._bloom_repository
+
+    @property
+    def deduplication_service(self) -> DeduplicationService:
+        """Application service deciding whether a URL is newly discovered."""
+        if self._deduplication_service is None:
+            self._deduplication_service = DeduplicationService(self.bloom_repository)
+        return self._deduplication_service
 
     @property
     def ring_membership_repository(self) -> RingMembershipRepository:

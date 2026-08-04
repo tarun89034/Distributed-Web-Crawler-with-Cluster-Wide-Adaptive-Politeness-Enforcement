@@ -3,19 +3,24 @@
 A horizontally scalable web crawler coordinated through Redis, consistent
 hashing, and per-domain rate limiting.
 
-**Status: Milestone 8 — cross-node forwarding.** A discovered URL is
-normalised, routed to its owning node, queued in a bounded local frontier,
-ordered by priority with deterministic ageing, gated by a per-domain token
-bucket, fetched over HTTP, and parsed into discovered URLs. URLs owned by
-*another* node are now **delivered to it** rather than merely packaged, so
-several nodes cooperate on one crawl. What remains are the decisions that
-keep the loop bounded: deduplication, adaptive rates, and failure recovery.
-See [docs/Architecture.md](docs/Architecture.md) for the design.
+**Status: Milestone 9 — distributed deduplication.** A discovered URL is
+normalised, **checked against a cluster-wide seen-URL filter**, routed to its
+owning node (and delivered there if that node is not this one), queued in a
+bounded local frontier, ordered by priority with deterministic ageing, gated
+by a per-domain token bucket, fetched over HTTP, and parsed into more
+discovered URLs. The loop now **terminates**: repeats are recognised once for
+the whole cluster instead of being followed forever. What remains is adaptive
+rates and failure recovery. See [docs/Architecture.md](docs/Architecture.md)
+for the design.
 
 ## The pipeline
 
 ```
-URL discovered → normalise → resolve owner (local ring)
+URL discovered → normalise → seen before?  ── yes ─→ dropped
+                                    │
+                                    no
+                                    ↓
+                             resolve owner (local ring)
                                     ↓
                         ┌───────────┴───────────┐
                      local                   remote
@@ -32,8 +37,72 @@ URL discovered → normalise → resolve owner (local ring)
                         ↓
                      Parser → ParseResult
                         ↓
-              discovered URLs (back to routing, once dedup lands)
+              discovered URLs (back to routing — the loop closes)
 ```
+
+## Deduplication
+
+Every discovered link passes through `DeduplicationService` before it can be
+routed, so a cycle of pages linking to each other is broken at the first
+repeat. The service answers one question — *has this URL been discovered?* —
+and nothing about scheduling, ownership, or depth.
+
+The seen set is a Bloom filter in one shared Redis bit array, so a URL
+recorded by any node is known to all of them. At a 0.1% error rate that is
+**17 MiB for ten million URLs** — measured at 9.6 bits per URL, **72×
+smaller** than holding the URL strings.
+
+The price is that the filter is probabilistic, and the direction matters:
+
+| | Possible? | Consequence |
+|---|---|---|
+| **False positive** — new URL reported as seen | Yes, at the configured rate | One page not crawled |
+| **False negative** — seen URL reported as new | **Never** | — |
+
+Bits are only set, never cleared, so the uncertainty falls entirely on the
+harmless side. A crawler that occasionally skips a page is slightly less
+complete; one that re-queues fetched pages does not finish.
+
+**The operation is atomic, and the unsafe version is unreachable.** The port
+offers `check_and_add(url) -> already_seen` and deliberately no `contains`
+and no `add` — a read followed by a write would let two nodes both observe
+"not seen" and both crawl, which is the *expected* interleaving under crawler
+load, not a rare one. The *k* `GETBIT`s and *k* `SETBIT`s run in one
+`MULTI`/`EXEC`, so concurrent callers see exactly one acceptance between them.
+
+Sizing is the standard optimum, computed at construction and documented in
+`bloom_filter.py`:
+
+```
+m = ceil( -n * ln(p) / (ln 2)^2 )      bit array size
+k = round( (m / n) * ln 2 )            hash count
+```
+
+`BloomSnapshot` reports estimated insertions, fill ratio, and the error rate
+actually being achieved — all inferred from the bits rather than from a
+counter that could drift from them. Once that rate passes the configured
+target the filter logs a warning, because a saturated filter never errors; it
+silently starts discarding real URLs.
+
+URLs enter the filter as a `URLFingerprint` — a value object, like `NodeID`
+and `EnvelopeID`. The digest is a wire format (changing it invalidates every
+recorded bit cluster-wide), so confining it to one type means swapping
+MurmurHash3 or xxHash in later is one class and one set of tests. It is
+deliberately *not* the ring's `HashFunction`: both hash, but they invalidate
+different state, and swapping the ring's digest must not silently reset the
+seen-URL filter.
+
+**The parser never touches the filter.** It returns every link it finds,
+duplicates included; collapsing them is a fact about the crawl, not about the
+document. Wiring the two would put a Redis round trip inside CPU-bound parsing
+and make both untestable apart.
+
+**This is not the same as transport idempotency.** Envelope ids stop a
+*retried delivery* being enqueued twice — exact, per-node, seconds. The Bloom
+filter stops a *page* being crawled twice — probabilistic, cluster-wide,
+permanent. Two independent discoveries of one URL are two envelopes with two
+ids, and the transport admits both; only the filter recognises them as one
+page.
 
 ## Cooperating nodes
 
@@ -244,6 +313,19 @@ Benchmark forwarding (starts two nodes; 1,000 and 10,000 envelopes):
 uv run python scripts/benchmark_forwarding.py
 ```
 
+Benchmark deduplication (1,000,000 URLs; adds a Redis section if one is up):
+
+```sh
+uv run python scripts/benchmark_bloom.py
+CRAWLER_REDIS_HOST=localhost uv run python scripts/benchmark_bloom.py
+```
+
+Measured on one million URLs sized for one million at 1%: fingerprint 1.05 µs,
+bit placement 1.45 µs, insert 7.6 µs (~131,000/s), lookup 4.0 µs
+(~253,000/s), 1.14 MiB total. The estimator reported 999,953 insertions
+against 1,000,000 actual, and the measured false-positive rate was 0.00956
+against a 0.01 target.
+
 Measured between two nodes on loopback: encode 6.9 µs, decode 10.9 µs, ~299
 bytes per envelope; 1,000 sequential at 0.38 ms each; 10,000 concurrent at
 ~3,600 envelopes/s. Throughput is flat from 1,000 to 10,000, and a recognised
@@ -344,7 +426,9 @@ development. Key variables:
 | `CRAWLER_REDIS_MAX_RETRY_ATTEMPTS` | `3` | Attempts per transient failure |
 | `CRAWLER_REDIS_RETRY_BASE_DELAY_SECONDS` | `0.05` | First backoff delay; doubles per retry |
 | `CRAWLER_REDIS_RETRY_MAX_DELAY_SECONDS` | `1.0` | Backoff ceiling |
-| `CRAWLER_BLOOM_EXPECTED_ITEMS` | `10000000` | Bloom filter sizing |
+| `CRAWLER_BLOOM_KEY` | `crawler:seen-urls` | Redis key holding the seen-URL bit array |
+| `CRAWLER_BLOOM_EXPECTED_ITEMS` | `10000000` | URLs the filter is sized for; exceeding it raises the error rate rather than failing |
+| `CRAWLER_BLOOM_FALSE_POSITIVE_RATE` | `0.001` | Target error rate at that capacity; tighter costs memory |
 | `CRAWLER_HASH_RING_VIRTUAL_NODES` | `128` | Ring positions per physical node |
 | `CRAWLER_FRONTIER_MAX_SIZE` | `100000` | Local frontier capacity; raises `FrontierFullError` when full |
 | `CRAWLER_FRONTIER_AGING_INTERVAL` | `100` | Dispatches before a waiting URL is promoted one priority level |
@@ -381,8 +465,10 @@ src/crawler/
                    exceptions, ports (Protocols), logging factory
   application/     services + use cases (constructor-injected skeletons)
   infrastructure/  adapters for the ports
-    hashing/       consistent hash ring, hash functions, ownership resolver
+    hashing/       consistent hash ring, hash functions, ownership resolver,
+                   URL fingerprinting for deduplication
     persistence/   Redis adapters: membership, heartbeats, rate state,
+                   seen-URL Bloom filter (atomic check-and-add),
                    connection pool, retry, JSON serialization
     scheduling/    LocalFrontier (bounded priority queue with ageing),
                    TokenBucket, PolitenessController — per-domain gating

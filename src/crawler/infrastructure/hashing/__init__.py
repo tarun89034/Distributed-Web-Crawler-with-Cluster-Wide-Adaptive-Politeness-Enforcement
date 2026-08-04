@@ -2,9 +2,16 @@
 
 Provides the concrete :class:`~crawler.core.interfaces.HashRing` and
 :class:`~crawler.core.interfaces.OwnershipResolver` implementations, plus the
-:class:`HashFunction` abstraction that determines ring placement.
+:class:`HashFunction` abstraction that determines ring placement and the
+:class:`URLFingerprinter` that derives deduplication identities. The two
+digest abstractions are deliberately independent — see
+:mod:`crawler.infrastructure.hashing.fingerprint`.
 """
 
+from crawler.infrastructure.hashing.fingerprint import (
+    Sha256UrlFingerprinter,
+    URLFingerprinter,
+)
 from crawler.infrastructure.hashing.hash_function import (
     SHA256_SPACE_SIZE,
     HashFunction,
@@ -23,4 +30,6 @@ __all__ = [
     "HashFunction",
     "HashRingOwnershipResolver",
     "Sha256HashFunction",
+    "Sha256UrlFingerprinter",
+    "URLFingerprinter",
 ]

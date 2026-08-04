@@ -6,6 +6,7 @@ application services (later milestones). All timestamps are timezone-aware
 UTC ``datetime`` values by convention.
 """
 
+from crawler.core.models.bloom import BloomSnapshot
 from crawler.core.models.dispatch import READY, DispatchCandidate, DispatchDecision
 from crawler.core.models.fetch import FetchContext, FetchResult
 from crawler.core.models.forwarding import ForwardingEnvelope, ForwardingResult
@@ -20,6 +21,7 @@ from crawler.core.models.rate import RateFeedback, RateState
 
 __all__ = [
     "READY",
+    "BloomSnapshot",
     "DispatchCandidate",
     "DispatchDecision",
     "DomainPolitenessView",

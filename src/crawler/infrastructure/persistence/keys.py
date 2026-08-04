@@ -3,8 +3,11 @@
 Every key the crawler touches is built here, so the keyspace can be read off
 one file rather than reconstructed from scattered f-strings.
 
-Only the keys defined by the PRD exist at this milestone: frontier and Bloom
-storage are deliberately absent.
+The seen-URL filter is the one exception, and deliberately: its key is
+configuration (``CRAWLER_BLOOM_KEY``) rather than a derived name, because a
+deployment may want two crawls to share a namespace or to keep separate
+filters per corpus. Durable frontier storage remains absent, awaiting its own
+milestone.
 """
 
 from typing import Final

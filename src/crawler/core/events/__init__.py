@@ -26,10 +26,12 @@ from crawler.core.events.events import (
     RateUpdated,
     RetryAfterRegistered,
     TokenConsumed,
+    URLAccepted,
     URLDequeued,
     URLDiscovered,
     URLForwardPrepared,
     URLQueued,
+    URLSeen,
 )
 
 __all__ = [
@@ -52,8 +54,10 @@ __all__ = [
     "RateUpdated",
     "RetryAfterRegistered",
     "TokenConsumed",
+    "URLAccepted",
     "URLDequeued",
     "URLDiscovered",
     "URLForwardPrepared",
     "URLQueued",
+    "URLSeen",
 ]

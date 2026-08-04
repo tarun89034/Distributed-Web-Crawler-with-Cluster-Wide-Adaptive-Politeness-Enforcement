@@ -6,7 +6,7 @@ from datetime import datetime
 from crawler.core.domain import CrawlPriority
 from crawler.core.events.base import DomainEvent
 from crawler.core.models import Heartbeat, NodeInfo, RateState
-from crawler.core.value_objects import URL, DomainName, EnvelopeID, NodeID
+from crawler.core.value_objects import URL, DomainName, EnvelopeID, NodeID, URLFingerprint
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -184,6 +184,37 @@ class URLForwardPrepared(DomainEvent):
     url: URL
     destination_node: NodeID
     priority: CrawlPriority
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class URLAccepted(DomainEvent):
+    """A URL was seen for the first time and recorded as seen.
+
+    The moment a URL enters the crawl. Emitted before anything schedules it —
+    deduplication decides whether a URL is *new*, never whether or when it is
+    crawled.
+    """
+
+    url: URL
+    fingerprint: URLFingerprint | None = None
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class URLSeen(DomainEvent):
+    """A URL was rejected as one already recorded.
+
+    High-volume by nature: most links on most pages point somewhere already
+    known, and suppressing them is the filter working rather than anything
+    going wrong.
+
+    May be a false positive — the filter answers "probably seen" — in which
+    case a genuinely new URL is dropped. That is the trade the filter makes,
+    and it is why this carries the fingerprint: a URL wrongly suppressed can
+    only be investigated through the bits it mapped to.
+    """
+
+    url: URL
+    fingerprint: URLFingerprint | None = None
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)

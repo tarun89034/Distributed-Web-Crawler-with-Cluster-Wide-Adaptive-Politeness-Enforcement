@@ -9,7 +9,7 @@ subclass) on storage failures.
 from collections.abc import Iterable, Sequence
 from typing import Protocol
 
-from crawler.core.models import Heartbeat, Ownership, QueueEntry, RateState
+from crawler.core.models import BloomSnapshot, Heartbeat, Ownership, QueueEntry, RateState
 from crawler.core.value_objects import URL, DomainName, NodeID
 
 
@@ -115,12 +115,37 @@ class RateRepository(Protocol):
 
 
 class BloomRepository(Protocol):
-    """Stores the probabilistic set of already-seen URLs."""
+    """Stores the probabilistic set of already-seen URLs.
 
-    async def add(self, url: URL) -> None:
-        """Mark ``url`` as seen."""
+    The port offers exactly one mutating operation, and it is atomic. There
+    is deliberately no ``contains`` and no ``add``: separate query and update
+    calls would let two nodes both observe "not seen" for the same URL before
+    either recorded it, and both would go on to crawl it. A filter that can
+    be used that way has no deduplication guarantee at all, only a strong
+    tendency, so the unsafe decomposition is not reachable from here.
+    """
+
+    async def check_and_add(self, url: URL) -> bool:
+        """Record ``url`` as seen and report whether it already was.
+
+        One indivisible operation. Concurrent callers racing on the same URL
+        see exactly one ``False`` between them, whichever node they run on.
+
+        Returns:
+            ``True`` if the URL had already been recorded, ``False`` if this
+            call is what recorded it. ``True`` may be a false positive — that
+            is the trade the filter makes — but never a false negative: a URL
+            that was recorded always reports as seen.
+
+        Raises:
+            BloomFilterError: If the filter cannot be queried or updated.
+        """
         ...
 
-    async def might_contain(self, url: URL) -> bool:
-        """Return whether ``url`` may have been seen (false positives possible)."""
+    async def snapshot(self) -> BloomSnapshot:
+        """Return an estimated view of the filter's current state.
+
+        Raises:
+            BloomFilterError: If the filter cannot be read.
+        """
         ...

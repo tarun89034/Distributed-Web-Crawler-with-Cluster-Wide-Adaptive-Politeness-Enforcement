@@ -9,6 +9,8 @@ into :class:`~crawler.core.exceptions.PersistenceError`, and retries only
 transient failures.
 """
 
+from crawler.infrastructure.persistence.bloom_filter import MAX_BIT_ARRAY_SIZE, BloomFilter
+from crawler.infrastructure.persistence.bloom_repository import RedisBloomRepository
 from crawler.infrastructure.persistence.connection import RedisConnectionProvider
 from crawler.infrastructure.persistence.errors import is_transient, translate
 from crawler.infrastructure.persistence.heartbeat_repository import RedisHeartbeatRepository
@@ -36,8 +38,11 @@ __all__ = [
     "DOMAIN_RATE_PREFIX",
     "HEARTBEAT_PREFIX",
     "HEARTBEAT_SCAN_PATTERN",
+    "MAX_BIT_ARRAY_SIZE",
     "RING_NODES_KEY",
     "SCHEMA_VERSION",
+    "BloomFilter",
+    "RedisBloomRepository",
     "RedisConnectionProvider",
     "RedisHeartbeatRepository",
     "RedisOwnershipRepository",
