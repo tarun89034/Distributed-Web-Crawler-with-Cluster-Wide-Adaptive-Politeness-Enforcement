@@ -1,11 +1,87 @@
-"""The :class:`FetchResult` model."""
+"""Models for one fetch: the request context and the response.
+
+The two are deliberately separate. :class:`FetchContext` describes *what was
+asked for and under what circumstances*; :class:`FetchResult` describes
+*what came back*. A context exists before a request is made and survives an
+attempt that produces no result at all, so folding its fields into the
+result would lose them exactly when they matter.
+"""
 
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from datetime import datetime
 from types import MappingProxyType
+from typing import Self
+from uuid import UUID, uuid4
 
-from crawler.core.value_objects import URL
+from crawler.core.exceptions import ValidationError
+from crawler.core.models.frontier import QueueEntry
+from crawler.core.value_objects import URL, DomainName
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class FetchContext:
+    """Everything known about a fetch request before it is issued.
+
+    Carries the work item plus the circumstances of this particular attempt,
+    so a fetcher receives request metadata as data rather than having to
+    reconstruct it or accept it as loose arguments.
+
+    Attributes:
+        entry: The queued work item being fetched.
+        scheduled_at: When the scheduler selected this entry for dispatch.
+            Fixed for the life of the work item.
+        dispatch_started_at: When *this attempt* began. Equal to
+            ``scheduled_at`` for a first attempt dispatched immediately; a
+            later attempt keeps the original ``scheduled_at`` and moves this,
+            so the two together give both total age and this attempt's age.
+        request_id: Identity of this attempt, generated per context.
+        attempt_number: 1-based. Always ``1`` today — nothing retries yet —
+            and the field exists so a retry carries its own count rather
+            than being indistinguishable from a first try.
+
+    Raises:
+        ValidationError: If ``attempt_number`` is below 1.
+    """
+
+    entry: QueueEntry
+    scheduled_at: datetime
+    dispatch_started_at: datetime
+    request_id: UUID = field(default_factory=uuid4)
+    attempt_number: int = 1
+
+    def __post_init__(self) -> None:
+        if self.attempt_number < 1:
+            raise ValidationError(f"attempt_number must be >= 1, got {self.attempt_number}")
+
+    @classmethod
+    def for_entry(cls, entry: QueueEntry, *, now: datetime, attempt_number: int = 1) -> Self:
+        """Return a context for ``entry`` dispatched at ``now``.
+
+        The common case: a first attempt going out as soon as it is chosen,
+        so scheduling and dispatch share an instant.
+        """
+        return cls(
+            entry=entry,
+            scheduled_at=now,
+            dispatch_started_at=now,
+            attempt_number=attempt_number,
+        )
+
+    @property
+    def url(self) -> URL:
+        """The URL to fetch."""
+        return self.entry.url
+
+    @property
+    def domain(self) -> DomainName:
+        """The domain being contacted."""
+        return self.entry.domain
+
+    @property
+    def is_retry(self) -> bool:
+        """Whether this is a repeat attempt rather than the first."""
+        return self.attempt_number > 1
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)

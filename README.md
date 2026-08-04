@@ -22,10 +22,16 @@ URL discovered → normalise → resolve owner (local ring)
                         ↓                (prepared, not sent)
         inspect → decide → consume
                         ↓
-                    dispatch → Fetcher → FetchResult (raw bytes)
-                                            ↓
-                                     Parser (later milestone)
+                dispatch → FetchContext → Fetcher → FetchResult (raw bytes)
+                                                        ↓
+                                                 Parser (later milestone)
 ```
+
+The fetcher takes a `FetchContext` — the work item plus this attempt's
+`request_id`, `attempt_number`, and timings — rather than a bare queue entry.
+A context outlives an attempt that returns nothing, which is when its
+metadata matters most, and later concerns extend the context instead of
+growing the `fetch()` signature.
 
 Dispatch inspects a window of `DispatchCandidate`s without consuming any,
 asks the politeness gate which may proceed, and only then removes that one.

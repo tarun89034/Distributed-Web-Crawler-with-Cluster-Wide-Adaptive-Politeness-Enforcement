@@ -3,19 +3,22 @@
 from collections.abc import Sequence
 from typing import Protocol
 
-from crawler.core.models import FetchResult, QueueEntry
+from crawler.core.models import FetchContext, FetchResult
 from crawler.core.value_objects import URL
 
 
 class Fetcher(Protocol):
     """Retrieves a dispatched URL over HTTP.
 
-    Takes the :class:`QueueEntry` the scheduler hands out, so the fetcher
-    slots directly onto the end of the dispatch pipeline.
+    Takes a :class:`FetchContext` rather than a bare
+    :class:`~crawler.core.models.QueueEntry`: the work item says *what* to
+    fetch, and the context adds the circumstances of this attempt. Passing
+    them together means later concerns — retries, deadlines — extend the
+    context instead of growing this signature.
     """
 
-    async def fetch(self, entry: QueueEntry) -> FetchResult:
-        """Fetch ``entry``'s URL and return the response.
+    async def fetch(self, context: FetchContext) -> FetchResult:
+        """Fetch ``context``'s URL and return the response.
 
         A response is returned for every status the server produces,
         including ``404`` and ``500``: those are answers, not failures.

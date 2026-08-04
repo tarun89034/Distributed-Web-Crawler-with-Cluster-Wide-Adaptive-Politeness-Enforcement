@@ -7,7 +7,7 @@ UTC ``datetime`` values by convention.
 """
 
 from crawler.core.models.dispatch import READY, DispatchCandidate, DispatchDecision
-from crawler.core.models.fetch import FetchResult
+from crawler.core.models.fetch import FetchContext, FetchResult
 from crawler.core.models.forwarding import ForwardingEnvelope
 from crawler.core.models.frontier import FrontierSnapshot, QueueEntry
 from crawler.core.models.hashing import RingSnapshot, VirtualNode
@@ -22,6 +22,7 @@ __all__ = [
     "DispatchCandidate",
     "DispatchDecision",
     "DomainPolitenessView",
+    "FetchContext",
     "FetchResult",
     "ForwardingEnvelope",
     "FrontierSnapshot",

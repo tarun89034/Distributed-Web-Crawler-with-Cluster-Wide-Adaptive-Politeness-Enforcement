@@ -20,7 +20,7 @@ from crawler.core.exceptions import (
     TooManyRedirectsError,
 )
 from crawler.core.logging import get_logger
-from crawler.core.models import FetchResult, QueueEntry
+from crawler.core.models import FetchContext, FetchResult
 from crawler.core.value_objects import URL
 from crawler.infrastructure.http.session import HttpSessionProvider
 
@@ -72,8 +72,8 @@ class AiohttpFetcher:
         self._config = config
         self._clock = clock if clock is not None else system_clock
 
-    async def fetch(self, entry: QueueEntry) -> FetchResult:
-        """Fetch ``entry``'s URL.
+    async def fetch(self, context: FetchContext) -> FetchResult:
+        """Fetch the URL described by ``context``.
 
         Raises:
             FetchTimeoutError: If the connect, read, or total budget expires.
@@ -81,12 +81,13 @@ class AiohttpFetcher:
             ResponseTooLargeError: If the body exceeds the configured cap.
             NetworkError: If the request fails for any other reason.
         """
-        return await self.fetch_url(entry.url)
+        return await self._fetch(context.url, context)
 
     async def fetch_url(self, url: URL) -> FetchResult:
-        """Fetch ``url`` directly, without a queue entry.
+        """Fetch ``url`` directly, without a request context.
 
         The same operation as :meth:`fetch`, for callers holding only a URL.
+        Log records simply carry no request identity.
 
         Raises:
             FetchTimeoutError: If the connect, read, or total budget expires.
@@ -94,6 +95,11 @@ class AiohttpFetcher:
             ResponseTooLargeError: If the body exceeds the configured cap.
             NetworkError: If the request fails for any other reason.
         """
+        return await self._fetch(url, None)
+
+    async def _fetch(self, url: URL, context: FetchContext | None) -> FetchResult:
+        """Perform the request, attributing log records to ``context``."""
+        identity = self._identity(context)
         started = FetchStarted(url=url, domain=url.domain)
         _logger.debug(
             "fetch started",
@@ -101,29 +107,40 @@ class AiohttpFetcher:
                 "event": type(started).__name__,
                 "url": url.value,
                 "domain": url.domain.value,
+                **identity,
             },
         )
         # Monotonic, so latency stays correct across a wall-clock adjustment.
         start = time.perf_counter()
         try:
-            return await self._perform(url, start)
+            return await self._perform(url, start, identity)
         except TimeoutError as error:
             # aiohttp raises the builtin TimeoutError; CancelledError is a
             # BaseException and so passes straight through this clause.
             timed_out = FetchTimeoutError(f"fetch of {url.value} timed out")
-            raise self._log_failure(url, start, timed_out, error) from error
+            raise self._log_failure(url, start, timed_out, error, identity) from error
         except aiohttp.TooManyRedirects as error:
             looping = TooManyRedirectsError(
                 f"fetch of {url.value} exceeded {self._config.max_redirects} redirects"
             )
-            raise self._log_failure(url, start, looping, error) from error
+            raise self._log_failure(url, start, looping, error, identity) from error
         except ResponseTooLargeError as error:
-            raise self._log_failure(url, start, error, error) from error
+            raise self._log_failure(url, start, error, error, identity) from error
         except aiohttp.ClientError as error:
             failed = NetworkError(f"fetch of {url.value} failed: {type(error).__name__}: {error}")
-            raise self._log_failure(url, start, failed, error) from error
+            raise self._log_failure(url, start, failed, error, identity) from error
 
-    async def _perform(self, url: URL, start: float) -> FetchResult:
+    @staticmethod
+    def _identity(context: FetchContext | None) -> dict[str, object]:
+        """Return the log fields identifying this request, if any."""
+        if context is None:
+            return {}
+        return {
+            "request_id": str(context.request_id),
+            "attempt": context.attempt_number,
+        }
+
+    async def _perform(self, url: URL, start: float, identity: dict[str, object]) -> FetchResult:
         """Issue the request and assemble the result."""
         session = self._provider.session
         async with session.get(
@@ -170,6 +187,7 @@ class AiohttpFetcher:
                 "latency_ms": round(result.elapsed_seconds * 1000, 2),
                 "bytes": result.content_length,
                 "redirects": result.redirect_count,
+                **identity,
             },
         )
         return result
@@ -195,7 +213,12 @@ class AiohttpFetcher:
         return b"".join(chunks)
 
     def _log_failure(
-        self, url: URL, start: float, translated: NetworkError, cause: BaseException
+        self,
+        url: URL,
+        start: float,
+        translated: NetworkError,
+        cause: BaseException,
+        identity: dict[str, object],
     ) -> NetworkError:
         """Record the failure and return the error for the caller to raise."""
         elapsed = time.perf_counter() - start
@@ -209,6 +232,7 @@ class AiohttpFetcher:
                 "reason": translated.message,
                 "error": type(cause).__name__,
                 "latency_ms": round(elapsed * 1000, 2),
+                **identity,
             },
         )
         return translated

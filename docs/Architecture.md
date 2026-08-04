@@ -632,6 +632,32 @@ header available, and a wrong guess is unrecoverable: the original bytes are
 gone. Returning bytes keeps the fetcher honest about what actually arrived
 and leaves the decision to the component that can see the evidence.
 
+### Request context versus result
+
+The fetcher takes a `FetchContext`, not a bare `QueueEntry`. The two models
+answer different questions:
+
+| | Describes | Exists |
+|---|---|---|
+| `FetchContext` | What was asked for, and under what circumstances | Before the request, and after one that produced nothing |
+| `FetchResult` | What came back | Only on a completed response |
+
+A context outlives an attempt that yields no result — a timeout, a refused
+connection — which is precisely when its metadata is most wanted. Folding
+`request_id` or `attempt_number` into the result would lose them in exactly
+those cases.
+
+It carries the work item plus `request_id`, `attempt_number`, `scheduled_at`,
+and `dispatch_started_at`. The two timestamps are separate on purpose:
+`scheduled_at` is fixed when the scheduler selects the entry, while
+`dispatch_started_at` moves per attempt, so together they give both the work
+item's total age and this attempt's age. Today they are always equal —
+nothing retries — and `attempt_number` is always `1`.
+
+The shape also keeps the signature stable. Retries, deadlines, and trace
+identifiers extend the context rather than growing `fetch()`'s parameter
+list, so the `Fetcher` port stops changing once callers pass a context.
+
 ### Why the parser is a separate milestone
 
 Fetching and parsing fail in unrelated ways and scale differently. Fetching

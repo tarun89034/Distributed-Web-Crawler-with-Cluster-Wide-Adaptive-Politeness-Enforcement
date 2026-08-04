@@ -24,7 +24,7 @@ from crawler.core.exceptions import (
     TooManyRedirectsError,
 )
 from crawler.core.interfaces import Fetcher
-from crawler.core.models import FetchResult, QueueEntry
+from crawler.core.models import FetchContext, FetchResult, QueueEntry
 from crawler.core.value_objects import URL
 from crawler.infrastructure.http import AiohttpFetcher, HttpSessionProvider
 from tests.http_support import COMPRESSED_BODY, OK_BODY
@@ -32,12 +32,16 @@ from tests.http_support import COMPRESSED_BODY, OK_BODY
 NOW = datetime(2026, 8, 4, 12, 0, 0, tzinfo=UTC)
 
 
-def an_entry(url: str) -> QueueEntry:
-    return QueueEntry(
-        url=URL(url),
-        depth=1,
-        discovered_at=NOW,
-        priority=CrawlPriority.NORMAL,
+def an_entry(url: str) -> FetchContext:
+    """Return a fetch context for ``url``, as the scheduler would produce."""
+    return FetchContext.for_entry(
+        QueueEntry(
+            url=URL(url),
+            depth=1,
+            discovered_at=NOW,
+            priority=CrawlPriority.NORMAL,
+        ),
+        now=NOW,
     )
 
 
