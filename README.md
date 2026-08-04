@@ -17,7 +17,7 @@ Redis is a coordination store, not a decision-maker. It holds three keys:
 
 | Key | Holds |
 |---|---|
-| `ring:nodes` | Cluster membership — the set of node identifiers |
+| `ring:nodes` | **Physical** node membership — node identifiers, nothing else |
 | `heartbeat:{node_id}` | Latest liveness signal, with a configurable TTL |
 | `domain_rate:{domain}` | Per-domain token-bucket state |
 
@@ -26,6 +26,22 @@ derived**. Who is in the cluster is a fact; who owns `example.com` is a
 conclusion, computed locally from that membership by the hash ring. So
 `owner_for()` performs no Redis call at all — resolution is ~2 µs of local
 arithmetic on the hot path, and it keeps working through a Redis outage.
+
+Concretely, Redis never stores a `RingSnapshot`, virtual nodes, or
+domain-to-node assignments. Each node rebuilds an identical ring locally
+from three inputs:
+
+| Input | Source |
+|---|---|
+| Physical node IDs | Redis (`ring:nodes`) |
+| Virtual-node count | Local config (`CRAWLER_HASH_RING_VIRTUAL_NODES`) |
+| Hash function | Code (`Sha256HashFunction`) |
+
+For a 6-node cluster that means Redis holds 6 short strings while each node
+derives 768 virtual nodes locally. This separation is mandatory and is
+enforced by `tests/test_membership_invariant.py`, including a static guard
+that fails if derived ring state is ever referenced in the persistence
+layer.
 
 ## Why consistent hashing (and why not modulo)
 

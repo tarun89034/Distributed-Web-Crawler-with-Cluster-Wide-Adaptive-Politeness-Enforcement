@@ -277,7 +277,7 @@ decision-maker. It holds exactly three things:
 
 | Key | Holds | Written by |
 |---|---|---|
-| `ring:nodes` | Set of node identifiers — cluster membership | `RedisOwnershipRepository` |
+| `ring:nodes` | Set of **physical** node identifiers — membership only | `RedisOwnershipRepository` |
 | `heartbeat:{node_id}` | Latest liveness signal, with a TTL | `RedisHeartbeatRepository` |
 | `domain_rate:{domain}` | Token-bucket state, no TTL | `RedisRateRepository` |
 
@@ -382,14 +382,43 @@ timezone-aware to be encoded: a naive datetime is ambiguous once two nodes
 sit in different zones, so the storage boundary is where that convention is
 enforced rather than hoped for.
 
-### Known constraint: virtual-node count is not shared
+### The membership/ownership separation (mandatory)
 
-Only membership is stored, and the ring is membership *plus* the
-virtual-node count. That count is deployment configuration
-(`CRAWLER_HASH_RING_VIRTUAL_NODES`), so nodes configured differently would
-build different rings from identical membership and disagree about ownership.
-The PRD fixes the keyspace at `ring:nodes`, so the value is not published;
-keeping it uniform across a deployment is an operational requirement.
+This is a standing architectural rule, not a milestone-3 implementation
+detail. It holds for every milestone from here on:
+
+> Redis persists **physical node membership only**. It never persists a
+> `RingSnapshot`, never virtual nodes, and never a domain-to-node
+> assignment. Each node reconstructs an identical ring **locally** from
+> exactly three inputs — the physical node IDs, the configured virtual-node
+> count, and the deterministic hash function — and every ownership decision
+> is computed locally.
+
+| Input to the ring | Where it comes from |
+|---|---|
+| Physical node IDs | Redis (`ring:nodes`) — the one shared fact |
+| Virtual-node count | Local configuration (`CRAWLER_HASH_RING_VIRTUAL_NODES`) |
+| Hash function | Code (`Sha256HashFunction`, deterministic by contract) |
+
+Everything else about the ring — 768 virtual nodes for a 6-node cluster,
+their positions, and every domain's owner — is recomputed, never read.
+Redis stores 6 short strings for that same cluster.
+
+The virtual-node count being *configuration rather than shared state* is
+deliberate: it is an input to local reconstruction, not something the
+cluster negotiates. The consequence is that a deployment must hold it
+uniform across nodes, since differing counts build different rings from
+identical membership.
+
+**Enforcement.** `tests/test_membership_invariant.py` checks this rather
+than trusting it. It asserts that stored members are plain node-ID strings
+in a Redis set (not documents), that stored size tracks physical nodes and
+not virtual nodes, that `ring:nodes` is the only ring key, that two nodes
+loading the same membership agree on every owner, and that ownership still
+resolves after the Redis connection is closed. A static guard additionally
+fails if the identifiers `RingSnapshot`, `VirtualNode`, or `virtual_nodes`
+appear anywhere in `infrastructure/persistence` — so a future milestone
+cannot start persisting derived ring state without the suite going red.
 
 ## Errors
 

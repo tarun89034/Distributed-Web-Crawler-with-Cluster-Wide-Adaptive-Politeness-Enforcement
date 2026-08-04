@@ -15,28 +15,38 @@ _logger = get_logger(__name__)
 
 @final
 class RedisOwnershipRepository:
-    """Stores cluster membership under ``ring:nodes``.
+    """Stores **physical node membership only**, under ``ring:nodes``.
 
     Implements the
     :class:`~crawler.core.interfaces.RingMembershipRepository` port.
 
-    What is stored is *membership* — the set of node identifiers — and
-    nothing else. Domain assignments are never written down: given the same
-    membership, every node builds an identical ring and computes the same
-    owner locally, so an assignment table would be redundant state that could
-    only ever disagree with the computation. This is why ``owner_for`` never
-    touches Redis.
+    What is stored is a set of physical node identifiers and nothing else.
+    Specifically, this repository never persists:
+
+    - a :class:`~crawler.core.models.RingSnapshot`,
+    - virtual nodes or their ring positions,
+    - domain-to-node assignments.
+
+    All of those are *derived*. Each node reconstructs an identical ring
+    locally from three inputs — the physical node IDs read from here, the
+    configured virtual-node count, and the deterministic hash function — and
+    every ownership decision is then computed locally. Storing derived state
+    would create a second source of truth that could only ever disagree with
+    the computation, and would have to be invalidated on every membership
+    change. This is why ``owner_for`` never touches Redis.
+
+    **This separation is mandatory and is enforced by
+    ``tests/test_membership_invariant.py``, not merely documented here.**
 
     A Redis set is the natural fit: membership is unordered, additions and
     removals are idempotent by construction, and ``SMEMBERS`` is a single
     round trip. Ordering is applied on read so callers see a stable sequence.
 
-    One operational constraint follows from storing only membership: the
-    virtual-node count is deployment configuration
-    (``CRAWLER_HASH_RING_VIRTUAL_NODES``) rather than shared state, so nodes
-    configured with different counts would build different rings from the
-    same membership. The PRD fixes the keyspace at ``ring:nodes``, so that
-    value is not published here; keeping it uniform is a deployment concern.
+    The virtual-node count is deliberately *configuration*
+    (``CRAWLER_HASH_RING_VIRTUAL_NODES``), not shared state — it is an input
+    to local reconstruction, not something the cluster negotiates. It follows
+    that a deployment must hold that value uniform across nodes, since
+    differing counts would build different rings from identical membership.
     """
 
     __slots__ = ("_policy", "_provider")
