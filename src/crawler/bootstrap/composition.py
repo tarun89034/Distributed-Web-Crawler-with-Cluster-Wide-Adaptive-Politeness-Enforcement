@@ -8,9 +8,12 @@ them to the application services.
 
 from typing import final
 
+from crawler import __version__
 from crawler.application.services import (
     DeduplicationService,
     ForwardingService,
+    HeartbeatPublisher,
+    MembershipMonitor,
     OwnershipService,
     RoutingService,
     SchedulerService,
@@ -62,6 +65,7 @@ from crawler.infrastructure.persistence import (
 )
 from crawler.infrastructure.scheduling import (
     ConstantRatePolicy,
+    HeartbeatScheduler,
     LocalFrontier,
     PolitenessController,
 )
@@ -91,9 +95,13 @@ class CompositionRoot:
         "_forwarding_service",
         "_frontier",
         "_hash_ring",
+        "_heartbeat_publisher",
         "_heartbeat_repository",
+        "_heartbeat_scheduler",
         "_http",
         "_local_node_id",
+        "_membership_monitor",
+        "_membership_scheduler",
         "_ownership_resolver",
         "_ownership_service",
         "_parser",
@@ -161,6 +169,13 @@ class CompositionRoot:
         # eagerly like the ring: a wiring mistake should surface at startup,
         # not on the first discovered URL.
         self._url_fingerprinter = Sha256UrlFingerprinter()
+
+        # The observation layer: a publisher, a monitor, and the two loops
+        # that drive them. All deferred, because each needs the store.
+        self._heartbeat_publisher: HeartbeatPublisher | None = None
+        self._heartbeat_scheduler: HeartbeatScheduler | None = None
+        self._membership_monitor: MembershipMonitor | None = None
+        self._membership_scheduler: HeartbeatScheduler | None = None
 
         self._redis: RedisConnectionProvider | None = None
         self._bloom_repository: RedisBloomRepository | None = None
@@ -384,6 +399,66 @@ class CompositionRoot:
         return self._deduplication_service
 
     @property
+    def heartbeat_publisher(self) -> HeartbeatPublisher:
+        """Application service announcing this node to the cluster."""
+        if self._heartbeat_publisher is None:
+            self._heartbeat_publisher = HeartbeatPublisher(
+                self.heartbeat_repository,
+                self._local_node_id,
+                version=__version__,
+                clock=system_clock,
+            )
+        return self._heartbeat_publisher
+
+    @property
+    def membership_monitor(self) -> MembershipMonitor:
+        """Application service observing which nodes are publishing."""
+        if self._membership_monitor is None:
+            self._membership_monitor = MembershipMonitor(
+                self.heartbeat_repository, clock=system_clock
+            )
+        return self._membership_monitor
+
+    @property
+    def heartbeat_scheduler(self) -> HeartbeatScheduler:
+        """Loop publishing this node's heartbeat, built but not started.
+
+        Building it starts nothing; :meth:`HeartbeatScheduler.start` does. A
+        process that only validates configuration never creates a task.
+        """
+        if self._heartbeat_scheduler is None:
+            self._heartbeat_scheduler = HeartbeatScheduler(
+                self._config.heartbeat.interval_seconds,
+                self.heartbeat_publisher.publish,
+                name="heartbeat",
+                clock=system_clock,
+            )
+        return self._heartbeat_scheduler
+
+    @property
+    def membership_scheduler(self) -> HeartbeatScheduler:
+        """Loop observing cluster membership, built but not started."""
+        if self._membership_scheduler is None:
+            self._membership_scheduler = HeartbeatScheduler(
+                self._config.heartbeat.monitor_interval_seconds,
+                self.membership_monitor.observe,
+                name="membership",
+                clock=system_clock,
+            )
+        return self._membership_scheduler
+
+    async def start_cluster_observation(self) -> None:
+        """Begin publishing heartbeats and observing membership.
+
+        Observation is opt-in rather than automatic: a CLI that validates
+        configuration, a test, or a one-shot tool has no business announcing
+        itself to the cluster, and a node that starts these loops is making a
+        claim about being part of it.
+        """
+        await self.heartbeat_scheduler.start()
+        await self.membership_scheduler.start()
+
+    @property
     def ring_membership_repository(self) -> RingMembershipRepository:
         """Cluster-membership storage."""
         if self._ring_membership_repository is None:
@@ -406,6 +481,13 @@ class CompositionRoot:
         ability to say so, and closing the outbound pool first would leave
         those handlers unable to complete.
         """
+        # The observation loops stop first: they hold the store, and a tick
+        # landing after the pool closed would report a failure caused by the
+        # shutdown itself.
+        if self._heartbeat_scheduler is not None:
+            await self._heartbeat_scheduler.aclose()
+        if self._membership_scheduler is not None:
+            await self._membership_scheduler.aclose()
         if self._forwarding_server is not None:
             await self._forwarding_server.aclose()
         if self._forwarding_client is not None:

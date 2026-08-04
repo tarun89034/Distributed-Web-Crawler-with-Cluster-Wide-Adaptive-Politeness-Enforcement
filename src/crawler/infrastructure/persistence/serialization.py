@@ -16,8 +16,9 @@ import json
 from datetime import UTC, datetime
 from typing import Any, Final
 
+from crawler.core.domain import NodeStatus
 from crawler.core.exceptions import PersistenceError, ValidationError
-from crawler.core.models import Heartbeat, RateState
+from crawler.core.models import UNKNOWN_VERSION, Heartbeat, RateState
 from crawler.core.value_objects import DomainName, NodeID
 
 SCHEMA_VERSION: Final = 1
@@ -37,12 +38,27 @@ def encode_heartbeat(heartbeat: Heartbeat) -> str:
             "node_id": heartbeat.node_id.value,
             "sequence": heartbeat.sequence,
             "sent_at": _encode_timestamp(heartbeat.sent_at, "heartbeat.sent_at"),
+            "status": heartbeat.status.value,
+            "version": heartbeat.version,
         }
     )
 
 
 def decode_heartbeat(raw: str) -> Heartbeat:
     """Return the :class:`Heartbeat` encoded in ``raw``.
+
+    ``status`` and ``version`` are optional on read while the rest are
+    required, and the asymmetry is deliberate. They were added after the
+    format shipped, so a cluster mid-upgrade contains heartbeats written
+    without them; a node that refused those would report its older peers as
+    absent for the duration of the rollout, which is precisely the false
+    alarm this layer exists to avoid. Absent values decode to the model's
+    defaults, and the schema version is *not* bumped: adding optional fields
+    keeps old readers working too, since they ignore what they do not know.
+
+    A value that is present but malformed is still rejected. Tolerating an
+    absent field is a compatibility decision; tolerating a corrupt one would
+    be misreading the format.
 
     Raises:
         PersistenceError: If the payload is malformed, of an unknown schema
@@ -54,9 +70,34 @@ def decode_heartbeat(raw: str) -> Heartbeat:
             node_id=NodeID(_require_str(payload, "node_id", "heartbeat")),
             sequence=_require_int(payload, "sequence", "heartbeat"),
             sent_at=_decode_timestamp(payload, "sent_at", "heartbeat"),
+            status=_decode_node_status(payload),
+            version=_optional_str(payload, "version", "heartbeat", UNKNOWN_VERSION),
         )
     except ValidationError as exc:
         raise PersistenceError(f"stored heartbeat holds an invalid value: {exc.message}") from exc
+
+
+def _decode_node_status(payload: dict[str, Any]) -> NodeStatus:
+    """Return the node status in ``payload``, defaulting when absent."""
+    raw = payload.get("status")
+    if raw is None:
+        return NodeStatus.ACTIVE
+    if not isinstance(raw, str):
+        raise PersistenceError(f"stored heartbeat field 'status' must be a string, got {raw!r}")
+    try:
+        return NodeStatus(raw)
+    except ValueError as exc:
+        raise PersistenceError(f"stored heartbeat has unknown status {raw!r}") from exc
+
+
+def _optional_str(payload: dict[str, Any], field: str, what: str, default: str) -> str:
+    """Return a string field, or ``default`` when it is absent."""
+    value = payload.get(field)
+    if value is None:
+        return default
+    if not isinstance(value, str):
+        raise PersistenceError(f"stored {what} field {field!r} must be a string, got {value!r}")
+    return value
 
 
 def encode_rate_state(state: RateState) -> str:

@@ -3,15 +3,17 @@
 A horizontally scalable web crawler coordinated through Redis, consistent
 hashing, and per-domain rate limiting.
 
-**Status: Milestone 9 — distributed deduplication.** A discovered URL is
-normalised, **checked against a cluster-wide seen-URL filter**, routed to its
+**Status: Milestone 10 — cluster observation.** A discovered URL is
+normalised, checked against a cluster-wide seen-URL filter, routed to its
 owning node (and delivered there if that node is not this one), queued in a
 bounded local frontier, ordered by priority with deterministic ageing, gated
 by a per-domain token bucket, fetched over HTTP, and parsed into more
-discovered URLs. The loop now **terminates**: repeats are recognised once for
-the whole cluster instead of being followed forever. What remains is adaptive
-rates and failure recovery. See [docs/Architecture.md](docs/Architecture.md)
-for the design.
+discovered URLs — a loop that terminates, because repeats are recognised once
+for the whole cluster. Nodes now also **publish heartbeats and observe each
+other**, so the cluster has a factual record of who is present. It does not
+yet decide that anyone has *failed*: that is failure detection, and it is
+deliberately the next milestone. See
+[docs/Architecture.md](docs/Architecture.md) for the design.
 
 ## The pipeline
 
@@ -113,6 +115,52 @@ filter stops a *page* being crawled twice — probabilistic, cluster-wide,
 permanent. Two independent discoveries of one URL are two envelopes with two
 ids, and the transport admits both; only the filter recognises them as one
 page.
+
+## Cluster observation
+
+Each node publishes a heartbeat on a timer; each node periodically reads
+every heartbeat and freezes what it saw into an immutable
+`MembershipSnapshot`. Comparing one snapshot with the next yields
+`NodeAppeared` and `NodeDisappeared`.
+
+**`NodeDisappeared` means "missing from the latest observation". It does not
+mean "failed".** A node leaves an observation when it shuts down cleanly, when
+it is mid-redeploy, when it was briefly slow enough for its heartbeat TTL to
+lapse — or when the *observer's* read to Redis came back short. Only some of
+those are failures, and an observation cannot tell which it is looking at.
+
+So this layer is careful to stay factual: the event logs at INFO rather than
+WARNING (a clean shutdown produces it), the record carries an explicit
+`interpretation` field saying it is not a verdict, and a failed read leaves
+the previous snapshot in place rather than reporting the whole cluster as
+having vanished at once.
+
+Observation is separated from detection because detection is *policy* — how
+long an absence must last, how many observations must agree, what happens to
+the missing node's domains. Policy is the part that gets tuned; keeping it
+above a stable observation layer means it can be replaced without touching
+how the cluster is read. It also means observation is safe enough to run from
+day one: nothing here can take a node out of service.
+
+Snapshots are immutable because they exist to be compared. A mutable view
+that refreshed itself would make "what changed since last time?"
+unanswerable — the previous state would quietly become the current one.
+
+Scheduling lives in infrastructure. `HeartbeatPublisher` publishes once and
+returns; `MembershipMonitor` observes once and returns; neither owns a timer,
+a loop, or a sleep, and the tests assert that against the AST.
+`HeartbeatScheduler` owns all of it, runs on a background task so publication
+never blocks crawling, corrects for drift, realigns rather than firing a
+backlog after a stall, and keeps going when a tick fails — a node that stopped
+announcing itself after one store hiccup would look exactly like one that had
+failed. Every clock and every sleep is injected, so **there are no timing
+assertions in these tests, because there is no timing**.
+
+A heartbeat carries the node's id, timestamp, its own `NodeStatus`, and its
+release version. In practice the status is always `ACTIVE`: a node cannot
+honestly report itself `SUSPECTED` or `DEAD`, since both are conclusions an
+observer reaches about a node that has gone quiet. No new Redis schema — same
+key, same TTL, two more optional fields in the existing payload.
 
 ## Cooperating nodes
 
@@ -330,6 +378,19 @@ uv run python scripts/benchmark_bloom.py
 CRAWLER_REDIS_HOST=localhost uv run python scripts/benchmark_bloom.py
 ```
 
+Benchmark cluster observation (100 and 1,000 nodes):
+
+```sh
+uv run python scripts/benchmark_membership.py
+CRAWLER_REDIS_HOST=localhost uv run python scripts/benchmark_membership.py
+```
+
+Measured with the store excluded: publishing costs 4.9 µs (~204,000/s) and is
+flat in cluster size — one write per node however many peers exist. Observing
+is linear: a full observation takes 0.10 ms at 100 nodes and 0.90 ms at
+1,000, so a 1,000-node cluster observed every ten seconds spends under a
+tenth of a percent of one core on knowing who is there.
+
 Measured on one million URLs sized for one million at 1%: fingerprint 1.05 µs,
 bit placement 1.45 µs, insert 7.6 µs (~131,000/s), lookup 4.0 µs
 (~253,000/s), 1.14 MiB total. The estimator reported 999,953 insertions
@@ -431,7 +492,8 @@ development. Key variables:
 | `CRAWLER_REDIS_HOST` / `CRAWLER_REDIS_PORT` | `localhost` / `6379` | Coordination backend |
 | `CRAWLER_HEARTBEAT_INTERVAL_SECONDS` | `5.0` | Heartbeat emission period |
 | `CRAWLER_HEARTBEAT_LIVENESS_TIMEOUT_SECONDS` | `15.0` | Silence before a node is declared dead |
-| `CRAWLER_HEARTBEAT_TTL_SECONDS` | `30.0` | Expiry on each stored heartbeat |
+| `CRAWLER_HEARTBEAT_TTL_SECONDS` | `30.0` | Expiry on each stored heartbeat; must exceed the interval, or a live node's entry lapses between beats |
+| `CRAWLER_HEARTBEAT_MONITOR_INTERVAL_SECONDS` | `10.0` | How often the cluster is observed. Separate from the publish interval: publishing is one write, observing scans every heartbeat |
 | `CRAWLER_REDIS_MAX_CONNECTIONS` | `32` | Connection-pool ceiling |
 | `CRAWLER_REDIS_MAX_RETRY_ATTEMPTS` | `3` | Attempts per transient failure |
 | `CRAWLER_REDIS_RETRY_BASE_DELAY_SECONDS` | `0.05` | First backoff delay; doubles per retry |
@@ -481,7 +543,9 @@ src/crawler/
                    seen-URL Bloom filter (atomic check-and-add),
                    connection pool, retry, JSON serialization
     scheduling/    LocalFrontier (bounded priority queue with ageing),
-                   TokenBucket, PolitenessController — per-domain gating
+                   TokenBucket, PolitenessController — per-domain gating,
+                   HeartbeatScheduler — periodic execution with injected
+                   clock and sleep
     http/          AiohttpFetcher + HttpSessionProvider (async fetching
                    with a pooled session), BeautifulSoupParser + encoding
                    detection (bytes → discovered URLs)

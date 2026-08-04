@@ -67,6 +67,9 @@ class ConfigLoader:
                 "CRAWLER_HEARTBEAT_LIVENESS_TIMEOUT_SECONDS", 15.0, float
             ),
             ttl_seconds=self._get("CRAWLER_HEARTBEAT_TTL_SECONDS", 30.0, float),
+            monitor_interval_seconds=self._get(
+                "CRAWLER_HEARTBEAT_MONITOR_INTERVAL_SECONDS", 10.0, float
+            ),
         )
 
     def _load_redis(self) -> RedisConfig:

@@ -76,11 +76,17 @@ class HeartbeatConfig:
         ttl_seconds: Expiry applied to each stored heartbeat entry. Must
             exceed the interval so a live node's entry never lapses between
             beats; a dead node's entry disappears on its own.
+        monitor_interval_seconds: How often the cluster is observed. Separate
+            from ``interval_seconds`` because publishing and observing answer
+            to different costs: publishing is one write per node, observing
+            scans every heartbeat in the cluster, so it is normally the
+            slower of the two.
     """
 
     interval_seconds: float
     liveness_timeout_seconds: float
     ttl_seconds: float
+    monitor_interval_seconds: float = 10.0
 
     def __post_init__(self) -> None:
         _require(
@@ -96,6 +102,10 @@ class HeartbeatConfig:
             self.ttl_seconds > self.interval_seconds,
             "heartbeat ttl_seconds must exceed interval_seconds, or entries expire "
             f"between beats ({self.ttl_seconds} <= {self.interval_seconds})",
+        )
+        _require(
+            self.monitor_interval_seconds > 0,
+            f"heartbeat monitor_interval_seconds must be > 0, got {self.monitor_interval_seconds}",
         )
 
 

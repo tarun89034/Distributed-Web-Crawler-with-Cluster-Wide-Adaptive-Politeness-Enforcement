@@ -6,6 +6,10 @@ implementations that decide whether a chosen URL may go out yet.
 """
 
 from crawler.infrastructure.scheduling.gates import AllowAllDispatchGate
+from crawler.infrastructure.scheduling.heartbeat_scheduler import (
+    HeartbeatScheduler,
+    ScheduledTask,
+)
 from crawler.infrastructure.scheduling.local_frontier import LocalFrontier
 from crawler.infrastructure.scheduling.politeness import (
     REASON_RATE_LIMITED,
@@ -22,7 +26,9 @@ __all__ = [
     "AllowAllDispatchGate",
     "ConstantRatePolicy",
     "DomainPolitenessState",
+    "HeartbeatScheduler",
     "LocalFrontier",
     "PolitenessController",
+    "ScheduledTask",
     "TokenBucket",
 ]

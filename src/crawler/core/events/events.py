@@ -3,9 +3,9 @@
 from dataclasses import dataclass
 from datetime import datetime
 
-from crawler.core.domain import CrawlPriority
+from crawler.core.domain import CrawlPriority, NodeStatus
 from crawler.core.events.base import DomainEvent
-from crawler.core.models import Heartbeat, NodeInfo, RateState
+from crawler.core.models import Heartbeat, MembershipSnapshot, NodeInfo, RateState
 from crawler.core.value_objects import URL, DomainName, EnvelopeID, NodeID, URLFingerprint
 
 
@@ -184,6 +184,83 @@ class URLForwardPrepared(DomainEvent):
     url: URL
     destination_node: NodeID
     priority: CrawlPriority
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class HeartbeatPublished(DomainEvent):
+    """This node announced itself to the cluster.
+
+    A statement that the signal was *written*, not that anything read it.
+    """
+
+    node_id: NodeID
+    sequence: int
+    sent_at: datetime
+    status: NodeStatus
+    version: str
+    latency_seconds: float
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class MembershipObserved(DomainEvent):
+    """The cluster was observed, and a snapshot taken.
+
+    Emitted on every observation, whether or not anything changed. An
+    unchanged cluster is itself a fact worth having a record of: it is the
+    difference between "nothing happened" and "nobody looked".
+    """
+
+    snapshot: MembershipSnapshot
+    latency_seconds: float
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class NodeAppeared(DomainEvent):
+    """A node was present in this observation and absent from the last.
+
+    Ordinarily a node starting up, but equally one whose heartbeat lapsed
+    briefly and came back. The event records the change in what was
+    *observed*; it does not claim the node just joined the cluster.
+    """
+
+    node_id: NodeID
+    first_seen_at: datetime
+    status: NodeStatus
+    cluster_size: int
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class NodeDisappeared(DomainEvent):
+    """A node was present in the last observation and absent from this one.
+
+    **This means "missing from the latest observation". It does not mean
+    "failed".** The distinction is the whole point of the event, and
+    conflating the two is the mistake this milestone exists to avoid.
+
+    A node leaves an observation for several ordinary reasons: it shut down
+    cleanly, it is mid-redeploy, its heartbeat expired while it was briefly
+    slow, or the coordination store hiccuped and the read came back short.
+    Only some of those are failures, and telling them apart needs a policy —
+    how long an absence must last, how many observations must agree, what to
+    do about it — that deliberately does not exist yet.
+
+    So nothing acts on this event. Ownership is not reassigned, work is not
+    redistributed, and the node is not marked ``DEAD``. It is a record that
+    the cluster's membership looked different this time, published so that
+    failure detection has something factual to build on when it arrives.
+
+    Attributes:
+        node_id: The node missing from this observation.
+        last_seen_at: When it last published, according to the previous
+            snapshot. How long ago that was is for a later policy to weigh.
+        last_status: What it said about itself when it was last seen.
+        cluster_size: How many nodes were observed *after* it went missing.
+    """
+
+    node_id: NodeID
+    last_seen_at: datetime
+    last_status: NodeStatus
+    cluster_size: int
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)

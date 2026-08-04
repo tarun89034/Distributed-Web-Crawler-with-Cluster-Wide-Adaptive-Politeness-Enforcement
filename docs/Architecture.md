@@ -1517,6 +1517,268 @@ and that round trip dominates — which is why nothing in `check_and_add`
 consults the snapshot, and why `snapshot()`'s `BITCOUNT` is kept off the
 per-URL path entirely.
 
+## Cluster observation
+
+The cluster can now watch itself. Each node publishes a heartbeat on a timer,
+each node periodically reads every heartbeat in the cluster, and the
+difference between one reading and the next is recorded as nodes appearing
+and disappearing.
+
+```
+node A                          Redis                        node A
+──────                          ─────                        ──────
+HeartbeatScheduler                                    HeartbeatScheduler
+   │ every interval                                      │ every interval
+   ▼                                                     ▼
+HeartbeatPublisher ──▶ heartbeat:node-a  ◀──────── MembershipMonitor
+   │                   heartbeat:node-b                   │
+   │ (TTL expires                                         ▼
+   │  on its own)                                  MembershipSnapshot
+                                                          │
+                                        compare with previous snapshot
+                                                          │
+                                              ┌───────────┴───────────┐
+                                          NodeAppeared         NodeDisappeared
+```
+
+That is the entire behaviour. Nothing here decides that a node has failed,
+nothing removes a node from the ring, and nothing redistributes work.
+
+### Why observation is separated from failure detection
+
+The two are separated because they are different *kinds* of thing. Observing
+is reading a fact: at 12:00:05, these six nodes had unexpired heartbeats.
+Detecting is applying a policy: how long an absence must last before it
+counts, how many consecutive observations must agree, whether one node's
+reading is enough to act on, what happens to the missing node's domains.
+
+Keeping them apart buys three things.
+
+**The policy is the part that changes.** Timeouts get tuned, quorum rules get
+argued about, and a detector that was right for a six-node cluster on one
+network is wrong for a sixty-node cluster on another. If detection were
+built into the code that reads the store, every one of those changes would be
+a change to the reading. Underneath a stable observation layer, detection can
+be replaced wholesale without touching how the cluster is read.
+
+**Observation is safe, so it can ship first.** Nothing in this layer can take
+a node out of service. It writes one key per node and reads them back; the
+worst it can do is log too much. That means it can run from the first day of
+a cluster's life, accumulating a factual record — timestamped, tested, and
+already correct — that a detector later consumes. Building detection first
+would have meant shipping something that could evict a healthy node before
+anything had ever verified that the heartbeats were arriving.
+
+**A verdict cannot be tested without the facts it is built from.** Testing
+"is this node dead" means constructing an entire cluster history. Testing
+"which nodes were present" means constructing a list. The layering is what
+makes the second possible, and the second is what a future detector's tests
+will be written against.
+
+The immediate consequence is visible in the vocabulary. There is a
+`NodeStatus.DEAD`, and a `liveness_timeout_seconds` in configuration, and
+neither is read by anything in this milestone. That is deliberate, and
+`test_the_liveness_timeout_is_configured_but_unused` asserts it.
+
+### Why membership changes are not failures
+
+`NodeDisappeared` means **"missing from the latest observation"**. It does
+not mean "failed", and the distinction is the whole point of the event.
+
+A node leaves an observation for several ordinary reasons:
+
+| What happened | Is it a failure? |
+|---|---|
+| Shut down cleanly for a deploy | No |
+| Being rolled during an upgrade | No |
+| Briefly slow, heartbeat TTL lapsed, will be back next tick | No |
+| The observer's read to Redis timed out and came back short | No — nothing happened to the node at all |
+| Process crashed, host lost | Yes |
+
+Only the last is a failure, and an observation cannot tell which one it is
+looking at. Treating them alike would mean reassigning a node's domains
+every time it was redeployed, and — worse — every time the *observer* had a
+bad second. The last row is the dangerous one: a store hiccup would otherwise
+manufacture a cluster-wide failure out of a network blip on one machine.
+
+So the layer is careful in three specific places:
+
+- `NodeDisappeared` is logged at **INFO, not WARNING**. A clean shutdown
+  produces this event, and an operator reading a warning would reasonably
+  conclude something had gone wrong.
+- The log record carries an explicit `interpretation` field saying it is not
+  a failure verdict, so nothing downstream reads the line as one.
+- A **failed read leaves the previous snapshot in place**. Replacing a real
+  observation with an empty one would report every node in the cluster as
+  having disappeared simultaneously, which is exactly the false alarm this
+  layer exists to avoid.
+
+The mirror-image rule applies to `NodeAppeared`: it records that a node is
+present that was not present last time, not that the node just joined. A
+node whose heartbeat lapsed and returned produces it too. The first
+observation is a special case — everything appears, because there is no
+earlier state to have been present in — and the log record says
+`first_observation: true` so a startup burst does not read as a wave of
+nodes joining.
+
+### Why snapshots are immutable
+
+A snapshot exists to be compared with the next one. That only works if the
+earlier one still means what it meant when it was taken.
+
+A mutable view that refreshed itself would make "what changed since last
+time?" unanswerable: by the time the comparison ran, the previous state would
+have quietly become the current one and every comparison would find nothing.
+Immutability is what makes the comparison a fact rather than a race.
+
+It also means a snapshot can be held, logged, handed to a status surface, or
+compared long after the cluster has moved on, with nothing having to defend
+it against concurrent modification. Two consequences follow from the model:
+
+- The mapping is wrapped in a `MappingProxyType` and copied on construction,
+  so a snapshot does not alias the dictionary it was built from — a caller
+  mutating that dictionary afterwards cannot change what was observed.
+- Ages are measured against `observed_at`, not against "now". A snapshot
+  reports the same figures however long it is kept, which is what lets it be
+  logged and re-read without the numbers drifting under it.
+
+The snapshot also carries no verdict fields at all — no `healthy`, no
+`failed`, no `dead`. `status_of()` returns `None` for a node that was not
+observed, and `None` means "not observed", never `DEAD`. Turning an absence
+into a status is precisely the step this milestone does not take.
+
+### Scheduling lives in infrastructure
+
+`HeartbeatPublisher` publishes one heartbeat and returns. `MembershipMonitor`
+takes one observation and returns. Neither owns a timer, a loop, or a sleep —
+`test_the_publisher_owns_no_loop` and `test_the_monitor_owns_no_loop` assert
+that against the AST, so a stray `asyncio.sleep` in either is a test failure.
+
+`HeartbeatScheduler` owns all of it. This is the same split the politeness
+engine makes, where `next_wakeup()` computes an instant and the caller
+decides what to do about it, and it exists for the same reason: business
+logic that sleeps can only be tested by waiting, and tests that wait are
+tests that eventually flake.
+
+Everything time-related is injected — the `Clock` decides when the next run
+is due, the sleep function decides how waiting happens — so the entire test
+suite for this milestone runs against a synthetic timeline. A fake sleep
+advances a fake clock and then raises `CancelledError`, which is exactly how
+a real shutdown ends the loop, so the loop is exercised through its real exit
+path rather than a test-only one. **There are no timing assertions anywhere
+in these tests, because there is no timing.**
+
+Three behaviours are worth stating:
+
+**Publication never blocks crawling.** The scheduler runs the publisher on
+its own background task. A slow or failing store delays the next heartbeat
+and nothing else; the fetch loop never awaits a heartbeat and never learns
+that one failed.
+
+**Deadlines do not drift.** The next deadline advances from the previous
+*deadline*, not from the moment the last run finished, so a run that takes
+three seconds does not push every later run three seconds later.
+
+**A missed interval realigns rather than firing a backlog.** After a long
+stall, the schedule resets to "one interval from now" instead of publishing
+the heartbeats it owes. Five heartbeats back-to-back tell an observer nothing
+the latest one does not, and the burst would arrive exactly when the store is
+least able to want it.
+
+**Failures never stop the loop.** A publication that fails is ordinary, and
+the right response is to try again next tick — not to stop announcing this
+node for the lifetime of the process. Expected failures log at WARNING,
+unexpected ones at ERROR with a traceback, and both continue. This is a
+deliberate departure from the project's usual "let bugs crash loudly" rule:
+a background loop that dies quietly would leave the node silent, and a silent
+node looks, to every observer, exactly like one that has failed.
+
+The publisher itself does *not* swallow failures — it raises, and the
+scheduler decides that a failed publication is survivable. Putting that
+policy in the publisher would leave a caller unable to tell a published
+heartbeat from a lost one. One visible consequence: the sequence number
+advances only on success, so it counts heartbeats the cluster could actually
+have seen rather than attempts.
+
+### What is in a heartbeat, and what a node may say about itself
+
+A heartbeat carries the node's identity, the time it was sent, the node's own
+`NodeStatus`, and the release it is running.
+
+Everything in it is a *declaration by the node about itself*. In practice the
+status is always `ACTIVE`: a node cannot honestly report itself `SUSPECTED`
+or `DEAD`, because both are conclusions an observer reaches about a node that
+has stopped speaking — and a node that has stopped speaking publishes
+nothing. The field exists so a node can announce a state it genuinely knows,
+such as draining before a planned shutdown, rather than leaving observers to
+infer it from silence.
+
+The version is there so a cluster mid-upgrade is visible in an observation
+rather than having to be inferred from behaviour.
+
+**No new Redis schema.** The same `heartbeat:{node_id}` key, the same TTL,
+the same JSON codec — `status` and `version` are two more fields inside the
+existing payload. They are *optional on read* and the schema version is
+deliberately **not** bumped, because a cluster mid-upgrade contains
+heartbeats written before the fields existed. A node that rejected those
+would report its older peers as absent for the whole rollout, which is the
+exact false alarm this layer exists to prevent. Adding optional fields keeps
+old readers working too, since they ignore what they do not recognise. A
+value that is *present but malformed* is still rejected: tolerating an absent
+field is a compatibility decision, tolerating a corrupt one would be
+misreading the format.
+
+Liveness remains expressed as key existence rather than timestamp
+comparison. A node that stops publishing disappears when its TTL expires,
+with no reaper process and no clock comparison between machines — which is
+what keeps this layer free of the one bug that plagues liveness code.
+
+### How the next milestone consumes a snapshot
+
+Failure detection does not need new plumbing. It needs a policy that reads
+the stream this layer already produces:
+
+| It already has | What detection adds |
+|---|---|
+| `MembershipSnapshot` per observation, immutable and timestamped | A rule over a *sequence* of them |
+| `disappeared_since(previous)` | How many consecutive absences count as suspicion |
+| `age_of(node)` and `oldest_heartbeat` | Comparison against `liveness_timeout_seconds`, already in configuration and already unused |
+| `NodeStatus` with `SUSPECTED` and `DEAD` | The transition that assigns them |
+| `NodeDisappeared` as a fact | `NodeLeft` as a verdict, and `OwnershipChanged` as the consequence |
+
+Concretely, a detector subscribes to observations rather than to the store.
+It keeps a short history of snapshots, applies its timeout to
+`age_of(node_id)`, promotes a node to `SUSPECTED` after one threshold and
+`DEAD` after another, and only then calls `OwnershipService.remove_node` —
+which already exists, and whose effect on the ring is already tested. The
+ring recomputes, ~1/N of domains move onto surviving nodes, and the existing
+consistent-hashing guarantees do the rest.
+
+Nothing in that requires changing the publisher, the monitor, the scheduler,
+or the snapshot. That is the point of drawing the line here.
+
+### Measured cost
+
+Cluster sizes of 100 and 1,000 nodes, arithmetic isolated from the store:
+
+| | 100 nodes | 1,000 nodes |
+|---|---|---|
+| Build a snapshot | 30.5 µs | 305 µs |
+| Compare two snapshots | 30.6 µs | 296 µs |
+| Full observation | 0.10 ms | 0.90 ms |
+| Observations per second | ~9,700 | ~1,100 |
+
+Publishing costs 4.9 µs and ~204,000/s, and is flat in cluster size — it is
+one write per node however many peers exist. Observation is linear, which is
+the shape to expect and the reason the two have separate intervals
+(`CRAWLER_HEARTBEAT_INTERVAL_SECONDS` and
+`CRAWLER_HEARTBEAT_MONITOR_INTERVAL_SECONDS`): a 1,000-node cluster observed
+every ten seconds spends under a tenth of a percent of one core on knowing
+who is there.
+
+Through Redis each observation is a `SCAN` plus an `MGET`, so the round trip
+dominates and the arithmetic above is the floor rather than the cost.
+
 ## The Redis coordination layer
 
 Redis is a **coordination store**, not a database of record and not a
@@ -1528,6 +1790,10 @@ decision-maker. It holds exactly three things:
 | `heartbeat:{node_id}` | Latest liveness signal, with a TTL | `RedisHeartbeatRepository` |
 | `domain_rate:{domain}` | Token-bucket state, no TTL | `RedisRateRepository` |
 | `crawler:seen-urls` | Bit array of discovered-URL fingerprints, no TTL | `RedisBloomRepository` |
+
+The heartbeat payload gained `status` and `version` with cluster observation.
+Same key, same TTL, same codec — see *Cluster observation* for why the schema
+version was deliberately not bumped.
 
 Durable frontier storage is deliberately absent; it arrives with its own
 milestone. The seen-URL key is configuration rather than a derived name, so a
@@ -1697,7 +1963,7 @@ Each subsequent milestone fills in a hole that already has a shape:
 | ~~URL execution pipeline~~ ✅ | `infrastructure/scheduling`, `application` | `Frontier` | `ForwardingEnvelope`/`FrontierSnapshot` models, `FrontierConfig`, normalisation |
 | Frontier persistence | `infrastructure/persistence` | `FrontierRepository` | none |
 | ~~Consistent hashing~~ ✅ | `infrastructure/hashing` | `HashRing`, `OwnershipResolver` | ports refined, `VirtualNode`/`RingSnapshot` models added |
-| Heartbeats & membership | `application` + `infrastructure` | uses `HeartbeatRepository` | none |
+| ~~Heartbeats & cluster observation~~ ✅ | `application` + `infrastructure` | uses `HeartbeatRepository` | `MembershipSnapshot`, heartbeat gains status and version, observation events, `monitor_interval_seconds` |
 | ~~Bloom filter / deduplication~~ ✅ | `infrastructure/persistence` | `BloomRepository` | `URLFingerprint`, `BloomSnapshot`, port replaced by atomic `check_and_add`, dedup events |
 | ~~Local politeness engine~~ ✅ | `infrastructure/scheduling` | `DispatchGate` | `PolitenessSnapshot` model, `Clock`, `dispatch_lookahead` |
 | Adaptive rate control (AIMD) | `infrastructure/scheduling` | `RatePolicy` | none — replaces `ConstantRatePolicy` |
