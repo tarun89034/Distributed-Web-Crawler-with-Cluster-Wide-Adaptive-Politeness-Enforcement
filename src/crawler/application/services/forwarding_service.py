@@ -5,7 +5,7 @@ from crawler.core.events import EnvelopeReceived, EnvelopeRejected, EnvelopeSent
 from crawler.core.exceptions import EnvelopeRejectedError
 from crawler.core.interfaces import EnvelopeRegistry, ForwardingTransport
 from crawler.core.logging import get_logger
-from crawler.core.models import ForwardingEnvelope, ForwardingReceipt
+from crawler.core.models import ForwardingEnvelope, ForwardingResult
 from crawler.core.value_objects import NodeID
 
 _logger = get_logger(__name__)
@@ -66,7 +66,7 @@ class ForwardingService:
         """Identity of the node this service runs on."""
         return self._local_node_id
 
-    async def forward(self, envelope: ForwardingEnvelope) -> ForwardingReceipt:
+    async def forward(self, envelope: ForwardingEnvelope) -> ForwardingResult:
         """Hand ``envelope`` to the node that owns its URL.
 
         Args:
@@ -74,8 +74,10 @@ class ForwardingService:
                 :meth:`RoutingService.route`.
 
         Returns:
-            The delivery receipt. A receipt reporting ``duplicate`` is a
-            success — the receiver already held this envelope.
+            The destination's acknowledgement. One reporting ``duplicate`` is
+            a success — the receiver already held this envelope. The envelope
+            it refers to is the one passed in, which is why the result does
+            not repeat its identity.
 
         Raises:
             ForwardingError: If the destination has no configured address.
@@ -83,32 +85,32 @@ class ForwardingService:
             ForwardingUnavailableError: If it could not be delivered within
                 the transport's attempt budget.
         """
-        receipt = await self._transport.send(envelope)
+        result = await self._transport.send(envelope)
         event = EnvelopeSent(
-            envelope_id=receipt.envelope_id,
-            destination_node=receipt.destination_node,
+            envelope_id=envelope.envelope_id,
+            destination_node=result.destination_node,
             url=envelope.url,
-            payload_bytes=receipt.payload_bytes,
-            latency_seconds=receipt.latency_seconds,
-            attempts=receipt.attempts,
-            duplicate=receipt.duplicate,
+            payload_bytes=result.payload_bytes,
+            latency_seconds=result.latency_seconds,
+            attempts=result.attempts,
+            duplicate=result.duplicate,
         )
         _logger.info(
             "envelope sent",
             extra={
                 "event": type(event).__name__,
                 "event_id": str(event.event_id),
-                "envelope_id": str(receipt.envelope_id),
-                "destination_node": receipt.destination_node.value,
+                "envelope_id": str(envelope.envelope_id),
+                "destination_node": result.destination_node.value,
                 "url": envelope.url.value,
                 "priority": envelope.priority.name,
-                "duplicate": receipt.duplicate,
-                "attempts": receipt.attempts,
-                "latency_ms": round(receipt.latency_seconds * 1000, 2),
-                "bytes": receipt.payload_bytes,
+                "duplicate": result.duplicate,
+                "attempts": result.attempts,
+                "latency_ms": round(result.latency_seconds * 1000, 2),
+                "bytes": result.payload_bytes,
             },
         )
-        return receipt
+        return result
 
     async def accept(
         self,

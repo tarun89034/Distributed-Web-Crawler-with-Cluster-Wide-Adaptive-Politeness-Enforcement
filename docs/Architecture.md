@@ -1123,6 +1123,30 @@ Two ports were added, and both are deliberately silent about transport:
 | `ForwardingTransport` | Carrying an envelope to its owning node |
 | `EnvelopeRegistry` | Remembering deliveries already admitted |
 
+**What crosses the port is the acknowledgement, not the exchange.**
+`ForwardingTransport.send` returns a `ForwardingResult` — accepted,
+duplicate, destination, attempts, latency, payload size — and nothing about
+how the envelope travelled. The client's own record of the exchange is a
+`ForwardingReceipt`, which stays in `infrastructure/network`.
+
+The split exists so the two can evolve apart. A receipt is written for the
+transport and for whoever reads its logs during an incident, so it keeps the
+envelope id and is free to grow transport-shaped fields — a status code, a
+response header, which peer address answered — none of which the application
+should ever have a name for. A result is written for the application, which
+already holds the envelope and would gain only a second copy of its identity
+that could disagree with the first.
+
+The rule that decides which fields cross: **a result carries what the caller
+cannot already know.** The envelope id it can (it holds the envelope), so
+that stays behind. The payload size it cannot — only the transport knows
+what its own encoding weighed — so that crosses, and `EnvelopeSent` can
+report bytes without the application ever learning that the encoding is
+JSON. `accepted` is always `True` today, because every other outcome raises;
+it is stated rather than implied so a caller reads an answer instead of
+inferring one from the absence of an exception, and so a transport that some
+day reports refusal without raising has somewhere to say so.
+
 `EnvelopeRegistry` is **synchronous**, unlike every repository port. That is
 the whole point: transport idempotency must not put a network round trip in
 front of each arriving envelope. Its `register` both checks and records in
@@ -1355,7 +1379,7 @@ Each subsequent milestone fills in a hole that already has a shape:
 | Adaptive rate control (AIMD) | `infrastructure/scheduling` | `RatePolicy` | none — replaces `ConstantRatePolicy` |
 | ~~HTTP fetching~~ ✅ | `infrastructure/http` | `Fetcher` | `FetchResult` extended, `HttpConfig`, fetch events |
 | ~~HTML parsing & link extraction~~ ✅ | `infrastructure/http` | `Parser` | `ParseResult` model, `RobotsDirective`, parse events |
-| ~~Cross-node forwarding~~ ✅ | `infrastructure/network` | `ForwardingTransport`, `EnvelopeRegistry` | `EnvelopeID`, `ForwardingReceipt`, envelope gains identity and creation time, `ForwardingConfig`, forwarding errors and events |
+| ~~Cross-node forwarding~~ ✅ | `infrastructure/network` | `ForwardingTransport`, `EnvelopeRegistry` | `EnvelopeID`, `ForwardingResult`, envelope gains identity and creation time, `ForwardingConfig`, forwarding errors and events |
 | Status/monitoring | `presentation/status` | `StatusReporter` | none (ring visualization already landed here) |
 | Event dispatcher | `infrastructure/messaging` | consumes `core.events` | none |
 

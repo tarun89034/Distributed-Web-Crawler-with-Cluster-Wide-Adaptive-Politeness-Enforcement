@@ -9,14 +9,14 @@ in the same process, and nothing above infrastructure would change.
 
 from typing import Protocol
 
-from crawler.core.models import ForwardingEnvelope, ForwardingReceipt
+from crawler.core.models import ForwardingEnvelope, ForwardingResult
 from crawler.core.value_objects import EnvelopeID
 
 
 class ForwardingTransport(Protocol):
     """Carries an envelope to the node that owns its URL."""
 
-    async def send(self, envelope: ForwardingEnvelope) -> ForwardingReceipt:
+    async def send(self, envelope: ForwardingEnvelope) -> ForwardingResult:
         """Deliver ``envelope`` to ``envelope.destination_node``.
 
         The transport reads the destination as an address. It does not
@@ -25,10 +25,12 @@ class ForwardingTransport(Protocol):
         answering it twice in two places is how two answers start to differ.
 
         Returns:
-            A :class:`ForwardingReceipt` once the destination has
-            acknowledged the envelope. A receipt whose ``duplicate`` flag is
-            set is still a success — the receiver already held this envelope,
-            so the work is queued exactly once.
+            A :class:`ForwardingResult` once the destination has acknowledged
+            the envelope — the acknowledgement itself, carrying nothing about
+            how it was obtained. Implementations keep their own record of the
+            exchange; only this crosses the port. A result whose ``duplicate``
+            flag is set is still a success — the receiver already held this
+            envelope, so the work is queued exactly once.
 
         Raises:
             EnvelopeRejectedError: If the destination refused the envelope

@@ -17,11 +17,12 @@ from crawler.core.config import CrawlerConfig, ForwardingConfig
 from crawler.core.events import EnvelopeRetried
 from crawler.core.exceptions import ForwardingError
 from crawler.core.logging import get_logger
-from crawler.core.models import ForwardingEnvelope, ForwardingReceipt
+from crawler.core.models import ForwardingEnvelope, ForwardingResult
 from crawler.core.value_objects import NodeID
 from crawler.infrastructure.http.session import HttpSessionProvider
 from crawler.infrastructure.network.errors import error_for_status, translate
 from crawler.infrastructure.network.peers import PeerDirectory
+from crawler.infrastructure.network.receipt import ForwardingReceipt
 from crawler.infrastructure.network.retry import run_with_transport_retry
 from crawler.infrastructure.network.serialization import CONTENT_TYPE, EnvelopeSerializer
 from crawler.infrastructure.persistence.retry import RetryPolicy
@@ -165,8 +166,14 @@ class ForwardingClient:
             local_node_id,
         )
 
-    async def send(self, envelope: ForwardingEnvelope) -> ForwardingReceipt:
+    async def send(self, envelope: ForwardingEnvelope) -> ForwardingResult:
         """Deliver ``envelope`` to the node named on it.
+
+        The full record of the exchange is assembled as a
+        :class:`ForwardingReceipt` and stays here, in the log line that names
+        the delivery. What is returned is the acknowledgement alone, which is
+        all the ``ForwardingTransport`` port promises and all a caller can
+        act on.
 
         Raises:
             ForwardingError: If no address is configured for the destination.
@@ -198,19 +205,7 @@ class ForwardingClient:
         )
         elapsed = time.perf_counter() - start
 
-        _logger.debug(
-            "envelope acknowledged",
-            extra={
-                "envelope_id": str(envelope.envelope_id),
-                "destination_node": node.value,
-                "url": envelope.url.value,
-                "duplicate": duplicate,
-                "attempts": attempts,
-                "latency_ms": round(elapsed * 1000, 2),
-                "bytes": len(payload),
-            },
-        )
-        return ForwardingReceipt(
+        receipt = ForwardingReceipt(
             envelope_id=envelope.envelope_id,
             destination_node=node,
             duplicate=duplicate,
@@ -218,6 +213,19 @@ class ForwardingClient:
             latency_seconds=elapsed,
             payload_bytes=len(payload),
         )
+        _logger.debug(
+            "envelope acknowledged",
+            extra={
+                "envelope_id": str(receipt.envelope_id),
+                "destination_node": receipt.destination_node.value,
+                "url": envelope.url.value,
+                "duplicate": receipt.duplicate,
+                "attempts": receipt.attempts,
+                "latency_ms": round(receipt.latency_seconds * 1000, 2),
+                "bytes": receipt.payload_bytes,
+            },
+        )
+        return receipt.to_result()
 
     async def _post(self, endpoint: str, payload: bytes, node: NodeID) -> bool:
         """Make one attempt, returning whether the peer called it a duplicate.

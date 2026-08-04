@@ -1,4 +1,10 @@
-"""Forwarding models: the envelope in flight and the receipt it earns."""
+"""Forwarding models: the envelope in flight, and the answer it comes back with.
+
+Both are transport-agnostic by construction. Nothing here names a protocol,
+a status code, or a socket — that vocabulary belongs to whichever adapter
+implements :class:`~crawler.core.interfaces.ForwardingTransport`, and keeping
+it out is what makes the port swappable rather than nominally so.
+"""
 
 from collections.abc import Mapping
 from dataclasses import dataclass, field
@@ -69,28 +75,52 @@ class ForwardingEnvelope:
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
-class ForwardingReceipt:
-    """The outcome of handing one envelope to its owner.
+class ForwardingResult:
+    """What the owning node said about an envelope handed to it.
 
-    A receipt exists only when the destination acknowledged the envelope.
-    Every other outcome raises, so a returned receipt is proof of delivery
-    rather than something a caller has to inspect for success.
+    This is the *acknowledgement*, expressed independently of whatever
+    carried the envelope. It names no protocol and no status code: an HTTP
+    transport, a queue, or an in-process handoff all answer the same three
+    questions — was it taken, had it been taken before, and what did it cost.
+    That is what lets the application depend on
+    :class:`~crawler.core.interfaces.ForwardingTransport` without ever
+    learning which of those is underneath.
+
+    The transport's own record of the exchange is a separate, richer thing
+    that stays in infrastructure. Only what a caller can act on crosses the
+    port.
+
+    Note what is deliberately *absent*: the envelope's identity. A caller
+    holding a result also holds the envelope it came from, so repeating the
+    id here would be a second copy of a fact that could only ever disagree
+    with the first. ``destination_node`` is kept despite the same argument
+    applying, because it records which node actually answered rather than
+    which one was addressed — the two are the same today, and a transport
+    that ever failed over would need them not to be.
 
     Attributes:
-        envelope_id: The envelope that was delivered.
-        destination_node: The node that acknowledged it.
+        accepted: Whether the destination took responsibility for the work.
+            Always ``True`` today: every other outcome raises, so a returned
+            result is proof of delivery. It is stated rather than implied so
+            a caller reads an answer instead of inferring one from the
+            absence of an exception, and so a transport that some day reports
+            refusal without raising has somewhere to say so.
         duplicate: Whether the receiver recognised the envelope as one it had
             already enqueued. A duplicate is a *successful* delivery — the
             work is queued exactly once, which is the point — so it is
             reported rather than raised.
+        destination_node: The node that acknowledged the envelope.
         attempts: Transport attempts made, including the successful one.
             ``1`` means it went first time.
         latency_seconds: Wall time from the first attempt to the
             acknowledgement, so retries and backoff are included.
-        payload_bytes: Size of the serialised envelope on the wire.
+        payload_bytes: Size of the envelope as transmitted. The one figure
+            here a caller cannot derive for itself — only the transport knows
+            what its encoding weighed — which is why it crosses the port
+            while the envelope id does not.
     """
 
-    envelope_id: EnvelopeID
+    accepted: bool
     destination_node: NodeID
     duplicate: bool = False
     attempts: int = 1

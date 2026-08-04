@@ -22,6 +22,7 @@ from crawler.infrastructure.network.errors import (
 )
 from crawler.infrastructure.network.idempotency import BoundedEnvelopeRegistry
 from crawler.infrastructure.network.peers import ENQUEUE_PATH, PeerDirectory
+from crawler.infrastructure.network.receipt import ForwardingReceipt
 from crawler.infrastructure.network.retry import run_with_transport_retry
 from crawler.infrastructure.network.serialization import (
     CONTENT_TYPE,
@@ -41,6 +42,7 @@ __all__ = [
     "BoundedEnvelopeRegistry",
     "EnvelopeSerializer",
     "ForwardingClient",
+    "ForwardingReceipt",
     "ForwardingServer",
     "PeerDirectory",
     "error_for_status",

@@ -6,6 +6,7 @@ mocked.
 """
 
 import asyncio
+import dataclasses
 import json
 
 import aiohttp
@@ -30,7 +31,8 @@ from crawler.core.exceptions import (
     NetworkError,
     ValidationError,
 )
-from crawler.core.models import ForwardingEnvelope, ForwardingReceipt
+from crawler.core.interfaces import ForwardingTransport
+from crawler.core.models import ForwardingEnvelope, ForwardingResult
 from crawler.core.value_objects import URL, EnvelopeID, NodeID
 from crawler.infrastructure.network import (
     ACCEPTED_STATUS,
@@ -42,6 +44,7 @@ from crawler.infrastructure.network import (
     BoundedEnvelopeRegistry,
     EnvelopeSerializer,
     ForwardingClient,
+    ForwardingReceipt,
     PeerDirectory,
     is_transient,
 )
@@ -96,6 +99,81 @@ class TestEnvelopeID:
     def test_compares_by_value(self) -> None:
         identity = EnvelopeID.generate()
         assert EnvelopeID(identity.value) == identity
+
+
+class TestForwardingResult:
+    """The acknowledgement contract, independent of what carried the envelope."""
+
+    def test_is_immutable(self) -> None:
+        result = ForwardingResult(accepted=True, destination_node=NODE_B)
+        with pytest.raises(dataclasses.FrozenInstanceError):
+            result.duplicate = True  # type: ignore[misc]
+
+    def test_compares_by_value(self) -> None:
+        assert ForwardingResult(
+            accepted=True, destination_node=NODE_B, attempts=2
+        ) == ForwardingResult(accepted=True, destination_node=NODE_B, attempts=2)
+
+    def test_defaults_describe_a_first_time_delivery(self) -> None:
+        result = ForwardingResult(accepted=True, destination_node=NODE_B)
+        assert result.duplicate is False
+        assert result.attempts == 1
+
+    def test_carries_no_transport_vocabulary(self) -> None:
+        # The point of the abstraction: nothing here names HTTP, a status
+        # code, or a socket, so a queue-based transport could return one
+        # unchanged.
+        fields = {field.name for field in dataclasses.fields(ForwardingResult)}
+        assert fields == {
+            "accepted",
+            "duplicate",
+            "destination_node",
+            "attempts",
+            "latency_seconds",
+            "payload_bytes",
+        }
+
+    def test_does_not_repeat_the_envelope_identity(self) -> None:
+        # A caller holding a result also holds the envelope it came from, so
+        # a second copy of the id would only be somewhere for the two to
+        # disagree. The transport's own receipt keeps it.
+        fields = {field.name for field in dataclasses.fields(ForwardingResult)}
+        assert "envelope_id" not in fields
+        assert "envelope_id" in {field.name for field in dataclasses.fields(ForwardingReceipt)}
+
+    def test_a_receipt_reports_itself_as_an_accepted_result(self) -> None:
+        identity = EnvelopeID.generate()
+        receipt = ForwardingReceipt(
+            envelope_id=identity,
+            destination_node=NODE_B,
+            duplicate=True,
+            attempts=3,
+            latency_seconds=0.25,
+            payload_bytes=299,
+        )
+
+        result = receipt.to_result()
+
+        # A receipt exists only on success, so acceptance is unconditional
+        # rather than a field that could never be False.
+        assert result == ForwardingResult(
+            accepted=True,
+            destination_node=NODE_B,
+            duplicate=True,
+            attempts=3,
+            latency_seconds=0.25,
+            payload_bytes=299,
+        )
+
+    async def test_the_transport_port_returns_a_result(self) -> None:
+        # The annotation is the assertion: mypy checks that ForwardingClient
+        # satisfies the port structurally, which it only does because `send`
+        # returns a result rather than the receipt it keeps for itself.
+        async with two_nodes() as (first, second):
+            transport: ForwardingTransport = first.client
+            result = await transport.send(an_envelope(second.node_id))
+            assert isinstance(result, ForwardingResult)
+            assert result.accepted is True
 
 
 class TestSerialization:
@@ -246,13 +324,13 @@ class TestRemoteEnqueue:
         async with two_nodes() as (first, second):
             envelope = an_envelope(second.node_id, "https://example.com/one")
 
-            receipt = await first.service.forward(envelope)
+            result = await first.service.forward(envelope)
 
-            assert receipt.duplicate is False
-            assert receipt.attempts == 1
-            assert receipt.destination_node == second.node_id
-            assert receipt.envelope_id == envelope.envelope_id
-            assert receipt.payload_bytes > 0
+            assert result.accepted is True
+            assert result.duplicate is False
+            assert result.attempts == 1
+            assert result.destination_node == second.node_id
+            assert result.payload_bytes > 0
             assert await second.queued_urls() == ["https://example.com/one"]
 
     async def test_nothing_is_queued_on_the_sender(self) -> None:
@@ -324,29 +402,31 @@ class TestIdempotency:
         async with two_nodes() as (first, second):
             envelope = an_envelope(second.node_id, "https://example.com/once")
 
-            first_receipt = await first.service.forward(envelope)
-            second_receipt = await first.service.forward(envelope)
+            first_result = await first.service.forward(envelope)
+            second_result = await first.service.forward(envelope)
 
-            assert first_receipt.duplicate is False
-            assert second_receipt.duplicate is True
+            assert first_result.duplicate is False
+            assert second_result.duplicate is True
             assert await second.queued_urls() == ["https://example.com/once"]
 
     async def test_a_duplicate_is_a_success_not_a_failure(self) -> None:
         async with two_nodes() as (first, second):
             envelope = an_envelope(second.node_id)
             await first.service.forward(envelope)
-            # No exception: the work is queued exactly once, which is what the
-            # sender asked for.
-            receipt = await first.service.forward(envelope)
-            assert isinstance(receipt, ForwardingReceipt)
+            # No exception, and the result says so: the work is queued exactly
+            # once, which is what the sender asked for.
+            result = await first.service.forward(envelope)
+            assert isinstance(result, ForwardingResult)
+            assert result.accepted is True
+            assert result.duplicate is True
 
     async def test_concurrent_redelivery_still_enqueues_once(self) -> None:
         async with two_nodes() as (first, second):
             envelope = an_envelope(second.node_id)
 
-            receipts = await asyncio.gather(*(first.service.forward(envelope) for _ in range(20)))
+            results = await asyncio.gather(*(first.service.forward(envelope) for _ in range(20)))
 
-            assert sum(1 for receipt in receipts if not receipt.duplicate) == 1
+            assert sum(1 for result in results if not result.duplicate) == 1
             assert await second.depth() == 1
 
     async def test_two_envelopes_for_one_url_both_arrive(self) -> None:
@@ -434,9 +514,9 @@ class TestBoundedEnvelopeRegistry:
             await first.service.forward(envelope)
             await first.service.forward(an_envelope(second.node_id, "https://example.com/other"))
 
-            receipt = await first.service.forward(envelope)
+            result = await first.service.forward(envelope)
 
-            assert receipt.duplicate is False
+            assert result.duplicate is False
             assert await second.depth() == 3
 
 
@@ -587,8 +667,8 @@ class TestBackpressure:
         assert 503 in RETRYABLE_STATUSES
         async with scripted_peer([503, 503, 202]) as peer:
             async with a_client_for(peer.base_url) as client:
-                receipt = await client.send(an_envelope(NODE_B))
-            assert receipt.attempts == 3
+                result = await client.send(an_envelope(NODE_B))
+            assert result.attempts == 3
             assert peer.attempts == 3
 
 
@@ -655,9 +735,9 @@ class TestRetryBehaviour:
     async def test_a_transient_failure_is_retried_until_it_succeeds(self) -> None:
         async with scripted_peer([503, 202]) as peer:
             async with a_client_for(peer.base_url) as client:
-                receipt = await client.send(an_envelope(NODE_B))
+                result = await client.send(an_envelope(NODE_B))
 
-            assert receipt.attempts == 2
+            assert result.attempts == 2
             assert peer.attempts == 2
 
     async def test_the_attempt_budget_is_honoured_exactly(self) -> None:
@@ -723,11 +803,11 @@ class TestHighVolumeForwarding:
                 for index in range(count)
             ]
 
-            receipts = await asyncio.gather(
+            results = await asyncio.gather(
                 *(first.service.forward(envelope) for envelope in envelopes)
             )
 
-            assert all(not receipt.duplicate for receipt in receipts)
+            assert all(not result.duplicate for result in results)
             arrived = await second.queued_urls()
             assert len(arrived) == count
             assert set(arrived) == {envelope.url.value for envelope in envelopes}
@@ -956,13 +1036,36 @@ class TestObservability:
         assert retried.delay_seconds == 0.05
         assert all(event.event_id for event in (sent, received, rejected, retried))
 
-    async def test_a_receipt_reports_size_and_latency(self) -> None:
+    async def test_the_sent_log_still_names_the_envelope_and_its_size(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        # The envelope id is now read from the envelope rather than from the
+        # transport's answer, and the byte count still comes across the port.
+        # Both must appear exactly as before.
         async with two_nodes() as (first, second):
-            receipt = await first.service.forward(an_envelope(second.node_id))
-            assert receipt.payload_bytes > 0
-            assert receipt.latency_seconds > 0
+            envelope = an_envelope(second.node_id, "https://example.com/logged")
+            with caplog.at_level("INFO"):
+                result = await first.service.forward(envelope)
 
-    async def test_a_receipt_counts_the_attempts_it_took(self) -> None:
+        sent = [record for record in caplog.records if record.msg == "envelope sent"]
+        assert len(sent) == 1
+        fields = vars(sent[0])
+        assert fields["event"] == "EnvelopeSent"
+        assert fields["envelope_id"] == str(envelope.envelope_id)
+        assert fields["destination_node"] == second.node_id.value
+        assert fields["url"] == "https://example.com/logged"
+        assert result.payload_bytes > 0
+        assert fields["bytes"] == result.payload_bytes
+        assert fields["duplicate"] is False
+        assert fields["attempts"] == 1
+
+    async def test_a_result_reports_size_and_latency(self) -> None:
+        async with two_nodes() as (first, second):
+            result = await first.service.forward(an_envelope(second.node_id))
+            assert result.payload_bytes > 0
+            assert result.latency_seconds > 0
+
+    async def test_a_result_counts_the_attempts_it_took(self) -> None:
         async with scripted_peer([503, 503, 202]) as peer, a_client_for(peer.base_url) as client:
             assert (await client.send(an_envelope(NODE_B))).attempts == 3
 
