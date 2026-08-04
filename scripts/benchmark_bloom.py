@@ -242,7 +242,7 @@ async def measure_redis() -> None:
             config,
         )
         await repository.reset()
-        service = DeduplicationService(repository)
+        service = DeduplicationService(repository, Sha256UrlFingerprinter())
 
         start = time.perf_counter()
         for index in range(REDIS_OPERATIONS):

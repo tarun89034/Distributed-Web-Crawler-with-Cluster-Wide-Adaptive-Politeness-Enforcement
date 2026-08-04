@@ -8,6 +8,7 @@ local bit array for the reasons set out in ``tests/bloom_support.py``.
 import asyncio
 import inspect
 import math
+from datetime import UTC, datetime
 
 import pytest
 from redis.asyncio import Redis
@@ -17,7 +18,7 @@ from crawler.core.config import ConfigLoader, MappingConfigSource
 from crawler.core.events import URLAccepted, URLSeen
 from crawler.core.exceptions import BloomFilterError, ConfigurationError, ValidationError
 from crawler.core.interfaces import BloomRepository
-from crawler.core.models import BloomSnapshot
+from crawler.core.models import BloomSnapshot, DeduplicationResult
 from crawler.core.normalization import normalize_url
 from crawler.core.value_objects import FINGERPRINT_BYTES, URL, URLFingerprint
 from crawler.infrastructure.hashing import (
@@ -38,6 +39,10 @@ from tests.bloom_support import LocalBloomFilter, a_bloom_config, a_url
 #: while the whole test stays a few seconds.
 LARGE_DATASET = 1_000_000
 
+#: Fixed decision time, so timestamps are asserted exactly rather than as a
+#: range — the project injects every clock for this reason.
+DECIDED_AT = datetime(2026, 8, 4, 12, 0, 0, tzinfo=UTC)
+
 
 @pytest.fixture
 def bloom_repository(
@@ -48,7 +53,11 @@ def bloom_repository(
 
 @pytest.fixture
 def dedup(bloom_repository: RedisBloomRepository) -> DeduplicationService:
-    return DeduplicationService(bloom_repository)
+    # The same fingerprinter the repository holds, as the composition root
+    # wires it: the reported identity must be the one the bits were set at.
+    return DeduplicationService(
+        bloom_repository, Sha256UrlFingerprinter(), clock=lambda: DECIDED_AT
+    )
 
 
 class TestURLFingerprint:
@@ -531,12 +540,16 @@ class TestAtomicity:
         assert operations == {"check_and_add", "snapshot"}
 
     def test_the_service_exposes_no_bare_membership_test(self) -> None:
+        # Pinned exactly, so adding a `contains` would fail here. Every
+        # operation that consults the filter also records into it, in one
+        # atomic call per URL — `filter_new` and `decide_all` are batch
+        # shapes over `check_and_add`, not a second path to it.
         operations = {
             name
             for name, _ in inspect.getmembers(DeduplicationService, inspect.isfunction)
             if not name.startswith("_")
         }
-        assert operations == {"check_and_add", "filter_new", "snapshot"}
+        assert operations == {"check_and_add", "decide_all", "filter_new", "snapshot"}
 
     async def test_concurrent_callers_see_exactly_one_acceptance(
         self, bloom_repository: RedisBloomRepository
@@ -588,8 +601,8 @@ class TestAtomicity:
 class TestDeduplicationService:
     async def test_reports_a_new_url_then_a_duplicate(self, dedup: DeduplicationService) -> None:
         url = URL("https://example.com/page")
-        assert await dedup.check_and_add(url) is False
-        assert await dedup.check_and_add(url) is True
+        assert (await dedup.check_and_add(url)).already_seen is False
+        assert (await dedup.check_and_add(url)).already_seen is True
 
     async def test_normalises_before_deciding(self, dedup: DeduplicationService) -> None:
         # Two spellings of one address must not occupy two entries — the same
@@ -598,8 +611,8 @@ class TestDeduplicationService:
         second = URL("https://example.com/page")
         assert normalize_url(first) == normalize_url(second)
 
-        assert await dedup.check_and_add(first) is False
-        assert await dedup.check_and_add(second) is True
+        assert (await dedup.check_and_add(first)).already_seen is False
+        assert (await dedup.check_and_add(second)).already_seen is True
 
     async def test_filter_new_keeps_only_unseen_urls_in_order(
         self, dedup: DeduplicationService
@@ -640,7 +653,9 @@ class TestDeduplicationService:
         # depends only on BloomRepository."
         signature = inspect.signature(DeduplicationService.__init__)
         parameters = [name for name in signature.parameters if name != "self"]
-        assert parameters == ["repository"]
+        # The fingerprinter and the clock are both core-level ports, not
+        # stores: the service still reaches no persistence but the filter.
+        assert parameters == ["repository", "fingerprinter", "clock"]
 
     async def test_it_works_against_any_port_implementation(self) -> None:
         # Structural typing, and proof nothing about Redis leaked upward.
@@ -663,9 +678,150 @@ class TestDeduplicationService:
                 )
 
         repository: BloomRepository = RecordingRepository()
-        service = DeduplicationService(repository)
-        assert await service.check_and_add(URL("https://example.com/")) is False
-        assert await service.check_and_add(URL("https://example.com/")) is True
+        service = DeduplicationService(repository, Sha256UrlFingerprinter())
+        assert (await service.check_and_add(URL("https://example.com/"))).already_seen is False
+        assert (await service.check_and_add(URL("https://example.com/"))).already_seen is True
+
+
+class TestDeduplicationResult:
+    """The verdict carries what is needed to judge it, not just the answer."""
+
+    async def test_a_new_url_yields_a_certain_negative(self, dedup: DeduplicationService) -> None:
+        result = await dedup.check_and_add(URL("https://example.com/fresh"))
+
+        assert result.already_seen is False
+        assert result.is_new is True
+        # A negative answer proves the URL was never recorded: at least one
+        # bit was newly set, and bits are never cleared.
+        assert result.estimated_false_positive_rate == 0.0
+        assert result.is_certain is True
+
+    async def test_a_duplicate_yields_an_uncertain_positive(
+        self, dedup: DeduplicationService
+    ) -> None:
+        url = URL("https://example.com/again")
+        await dedup.check_and_add(url)
+
+        result = await dedup.check_and_add(url)
+
+        assert result.already_seen is True
+        assert result.is_new is False
+        assert result.is_certain is False
+
+    async def test_it_carries_the_identity_the_bits_were_set_at(
+        self, dedup: DeduplicationService, bloom_repository: RedisBloomRepository
+    ) -> None:
+        # The reported fingerprint must be the one the filter addressed, or
+        # investigating a wrongly suppressed URL would follow the wrong bits.
+        url = URL("https://example.com/page")
+        result = await dedup.check_and_add(url)
+        assert result.fingerprint == bloom_repository.fingerprint(normalize_url(url))
+
+    async def test_the_identity_is_of_the_canonical_url(
+        self, dedup: DeduplicationService, bloom_repository: RedisBloomRepository
+    ) -> None:
+        # Not of whatever spelling the caller happened to pass.
+        result = await dedup.check_and_add(URL("https://Example.COM/page"))
+        assert result.fingerprint == bloom_repository.fingerprint(URL("https://example.com/page"))
+
+    async def test_it_records_when_the_decision_was_made(self, dedup: DeduplicationService) -> None:
+        result = await dedup.check_and_add(URL("https://example.com/timed"))
+        assert result.decision_timestamp == DECIDED_AT
+
+    async def test_confidence_is_unknown_until_the_fill_is_observed(
+        self, dedup: DeduplicationService
+    ) -> None:
+        # Reading the fill scans the whole array, so it is never done per
+        # URL. Until someone asks for statistics the honest answer to "how
+        # much can this True be trusted" is that it is not known.
+        url = URL("https://example.com/unmeasured")
+        await dedup.check_and_add(url)
+
+        assert (await dedup.check_and_add(url)).estimated_false_positive_rate is None
+
+    async def test_a_snapshot_populates_the_confidence(self, dedup: DeduplicationService) -> None:
+        url = URL("https://example.com/measured")
+        await dedup.check_and_add(url)
+
+        snapshot = await dedup.snapshot()
+        result = await dedup.check_and_add(url)
+
+        assert result.already_seen is True
+        assert result.estimated_false_positive_rate == snapshot.estimated_false_positive_rate
+
+    async def test_a_negative_stays_certain_after_a_snapshot(
+        self, dedup: DeduplicationService
+    ) -> None:
+        # An observed fill qualifies positives only. A negative cannot be
+        # wrong however full the filter is.
+        for index in range(50):
+            await dedup.check_and_add(a_url(index))
+        await dedup.snapshot()
+
+        result = await dedup.check_and_add(URL("https://example.com/brand-new"))
+
+        assert result.already_seen is False
+        assert result.estimated_false_positive_rate == 0.0
+
+    def test_it_is_immutable(self) -> None:
+        import dataclasses
+
+        result = DeduplicationResult(
+            already_seen=True,
+            fingerprint=Sha256UrlFingerprinter().fingerprint(URL("https://example.com/")),
+            decision_timestamp=DECIDED_AT,
+        )
+        with pytest.raises(dataclasses.FrozenInstanceError):
+            result.already_seen = False  # type: ignore[misc]
+
+    def test_it_compares_by_value(self) -> None:
+        fingerprint = Sha256UrlFingerprinter().fingerprint(URL("https://example.com/"))
+        first = DeduplicationResult(
+            already_seen=True, fingerprint=fingerprint, decision_timestamp=DECIDED_AT
+        )
+        second = DeduplicationResult(
+            already_seen=True, fingerprint=fingerprint, decision_timestamp=DECIDED_AT
+        )
+        assert first == second
+
+    def test_it_carries_exactly_the_documented_fields(self) -> None:
+        import dataclasses
+
+        fields = {field.name for field in dataclasses.fields(DeduplicationResult)}
+        assert fields == {
+            "already_seen",
+            "fingerprint",
+            "decision_timestamp",
+            "estimated_false_positive_rate",
+        }
+
+    async def test_decide_all_pairs_every_url_with_its_verdict(
+        self, dedup: DeduplicationService
+    ) -> None:
+        urls = [URL(f"https://example.com/{index}") for index in range(4)]
+        await dedup.check_and_add(urls[2])
+
+        decided = await dedup.decide_all(urls)
+
+        assert [url for url, _ in decided] == urls
+        assert [result.already_seen for _, result in decided] == [False, False, True, False]
+
+    async def test_decide_all_returns_canonical_urls(self, dedup: DeduplicationService) -> None:
+        decided = await dedup.decide_all([URL("https://Example.com/A")])
+        assert [url for url, _ in decided] == [normalize_url(URL("https://Example.com/A"))]
+
+    async def test_filter_new_is_decide_all_with_the_verdicts_dropped(
+        self, dedup: DeduplicationService
+    ) -> None:
+        # One decision path, so the two can never disagree about which URLs
+        # are new.
+        urls = [URL(f"https://example.com/pair{index}") for index in range(6)]
+        await dedup.check_and_add(urls[1])
+        await dedup.check_and_add(urls[4])
+
+        kept = list(await dedup.filter_new(urls))
+
+        assert kept == [urls[0], urls[2], urls[3], urls[5]]
 
 
 class TestObservability:

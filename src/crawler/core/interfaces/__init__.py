@@ -16,6 +16,7 @@ from crawler.core.interfaces.coordination import (
 )
 from crawler.core.interfaces.crawling import Fetcher, Parser
 from crawler.core.interfaces.dispatch_gate import DispatchGate
+from crawler.core.interfaces.fingerprinting import URLFingerprinter
 from crawler.core.interfaces.forwarding import EnvelopeRegistry, ForwardingTransport
 from crawler.core.interfaces.frontier import Frontier
 from crawler.core.interfaces.rate_policy import RatePolicy
@@ -47,4 +48,5 @@ __all__ = [
     "RingMembershipRepository",
     "Scheduler",
     "StatusReporter",
+    "URLFingerprinter",
 ]

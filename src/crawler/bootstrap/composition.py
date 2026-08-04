@@ -373,7 +373,14 @@ class CompositionRoot:
     def deduplication_service(self) -> DeduplicationService:
         """Application service deciding whether a URL is newly discovered."""
         if self._deduplication_service is None:
-            self._deduplication_service = DeduplicationService(self.bloom_repository)
+            # The same fingerprinter object the repository was given: the
+            # repository fingerprints to place bits and the service to report
+            # the identity, and two instances would be two answers.
+            self._deduplication_service = DeduplicationService(
+                self.bloom_repository,
+                self._url_fingerprinter,
+                clock=system_clock,
+            )
         return self._deduplication_service
 
     @property

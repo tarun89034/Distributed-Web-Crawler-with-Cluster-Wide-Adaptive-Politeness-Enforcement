@@ -47,6 +47,16 @@ routed, so a cycle of pages linking to each other is broken at the first
 repeat. The service answers one question — *has this URL been discovered?* —
 and nothing about scheduling, ownership, or depth.
 
+The answer is a `DeduplicationResult`, not a `bool`, because `already_seen` is
+a *probabilistic* claim and a bare boolean strips away everything needed to
+judge it: the `fingerprint` it was decided under, the `decision_timestamp`,
+and the `estimated_false_positive_rate` that says how far it can be trusted.
+Confidence is asymmetric and the model records that — a `False` carries a rate
+of exactly `0.0`, because a negative answer *proves* the URL was never
+recorded, while a `True` carries whatever the filter's current fill implies
+(or `None` when no fill has been observed, since reading it scans the whole
+array and is never done per URL).
+
 The seen set is a Bloom filter in one shared Redis bit array, so a URL
 recorded by any node is known to all of them. At a 0.1% error rate that is
 **17 MiB for ten million URLs** — measured at 9.6 bits per URL, **72×

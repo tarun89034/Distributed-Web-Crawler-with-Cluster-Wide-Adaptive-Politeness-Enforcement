@@ -23,25 +23,16 @@ still hand both the same :class:`HashFunction` if a deployment wants that;
 what it cannot do is make the coupling implicit.
 """
 
-from typing import Protocol, final
+from typing import final
 
+from crawler.core.interfaces import URLFingerprinter
 from crawler.core.value_objects import FINGERPRINT_BYTES, URL, URLFingerprint
 from crawler.infrastructure.hashing.hash_function import HashFunction, Sha256HashFunction
 
-
-class URLFingerprinter(Protocol):
-    """Derives the deduplication identity of a URL.
-
-    Implementations must be deterministic and free of process-level state.
-    Every node in the cluster derives fingerprints independently and writes
-    the resulting bits into one shared filter, so two nodes disagreeing about
-    a URL's fingerprint would silently split it into two entries and crawl it
-    twice.
-    """
-
-    def fingerprint(self, url: URL) -> URLFingerprint:
-        """Return the fingerprint of ``url``."""
-        ...
+#: Re-exported so adapters can import the port beside its implementation. The
+#: protocol itself lives in ``core`` because the application layer names it
+#: too, and application may not import infrastructure.
+__all__ = ["Sha256UrlFingerprinter", "URLFingerprinter"]
 
 
 @final

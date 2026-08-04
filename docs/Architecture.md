@@ -1421,6 +1421,55 @@ measured at 1.05 µs to fingerprint and 1.45 µs to place seven positions, so
 placement costs less than the single hash it replaces seven of. `h2` is
 forced odd, which rules out a zero step stacking all *k* positions on one bit.
 
+### The verdict is a result, not a boolean
+
+`DeduplicationService.check_and_add` returns a `DeduplicationResult`, not a
+`bool`. The reason is that `already_seen` is a *probabilistic* claim, and a
+bare boolean strips away everything needed to judge it:
+
+| Field | Answers |
+|---|---|
+| `already_seen` | Was this URL already recorded? |
+| `fingerprint` | Under which identity was that decided? |
+| `decision_timestamp` | When? |
+| `estimated_false_positive_rate` | How much can the answer be trusted? |
+
+The last field is the point. The same `True` means something quite different
+in a filter that is 2% full and one that is 80% full, and a caller handed a
+bare boolean has no way to tell the difference — so every caller ends up
+treating a maybe as a certainty.
+
+**Confidence is asymmetric, and the model says so.** When `already_seen` is
+`False` the rate is exactly `0.0`, and that is a certainty rather than an
+estimate: a negative answer means at least one bit was newly set, which
+*proves* the URL had never been recorded. `is_certain` reports precisely
+this. When `already_seen` is `True` the rate is whatever the filter's fill
+implies.
+
+**Why the rate can be `None`.** Reading the fill costs a `BITCOUNT` over the
+whole array — 17 MiB at the default sizing. Doing that per URL would put an
+O(m) scan on the hot path purely to decorate an answer that is already
+correct, so it is not done. The service reports the fill from the most recent
+`snapshot()` it was asked for, and `None` when none has been taken. `None`
+says "unknown", which is the honest answer; reporting a stale-but-plausible
+number instead would be worse, because nothing would distinguish it from a
+current one.
+
+**Where the fingerprint comes from.** The repository fingerprints to place
+bits; the service fingerprints to report the identity. The composition root
+hands both **the same `URLFingerprinter` instance**, so they cannot disagree
+— two implementations would mean the reported identity was not the one the
+bits were written at, which would send anyone investigating a wrongly
+suppressed URL to the wrong bits. `URLFingerprinter` is declared in
+`core.interfaces` for this reason: two layers now name it, and application
+code may not import infrastructure.
+
+This does mean the service holds a second collaborator besides the
+repository. That is the cost of the port staying `check_and_add(url) -> bool`
+while the result carries an identity the port does not return; the
+alternative was widening the port, which would have made every implementation
+responsible for reporting fingerprints it may not compute.
+
 ### Normalisation comes first
 
 `DeduplicationService` normalises before fingerprinting, through the *same*
