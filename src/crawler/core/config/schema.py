@@ -201,6 +201,70 @@ class HashRingConfig:
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
+class HttpConfig:
+    """Settings for the outbound HTTP client.
+
+    Attributes:
+        connect_timeout_seconds: Budget for establishing a connection.
+        read_timeout_seconds: Budget for any single socket read, which bounds
+            a server that dribbles bytes to keep a connection alive.
+        total_timeout_seconds: Budget for the whole request including
+            redirects and body transfer. The backstop the other two cannot
+            provide on their own.
+        max_redirects: Redirects followed before giving up.
+        max_connections: Total pooled connections across all hosts.
+        max_connections_per_host: Pooled connections to any single host. A
+            separate, much smaller cap: politeness is enforced by the
+            scheduler, and this stops a single slow host from consuming the
+            whole pool.
+        max_response_bytes: Largest body accepted, measured after
+            decompression. Exceeding it abandons the transfer rather than
+            buffering to completion.
+        accept: Default ``Accept`` header.
+        accept_language: Default ``Accept-Language`` header.
+    """
+
+    connect_timeout_seconds: float
+    read_timeout_seconds: float
+    total_timeout_seconds: float
+    max_redirects: int
+    max_connections: int
+    max_connections_per_host: int
+    max_response_bytes: int
+    accept: str
+    accept_language: str
+
+    def __post_init__(self) -> None:
+        _require(
+            self.connect_timeout_seconds > 0,
+            f"connect_timeout_seconds must be > 0, got {self.connect_timeout_seconds}",
+        )
+        _require(
+            self.read_timeout_seconds > 0,
+            f"read_timeout_seconds must be > 0, got {self.read_timeout_seconds}",
+        )
+        _require(
+            self.total_timeout_seconds >= self.connect_timeout_seconds,
+            "total_timeout_seconds must be >= connect_timeout_seconds "
+            f"({self.total_timeout_seconds} < {self.connect_timeout_seconds})",
+        )
+        _require(self.max_redirects >= 0, f"max_redirects must be >= 0, got {self.max_redirects}")
+        _require(
+            self.max_connections >= 1,
+            f"max_connections must be >= 1, got {self.max_connections}",
+        )
+        _require(
+            1 <= self.max_connections_per_host <= self.max_connections,
+            "max_connections_per_host must be in 1..max_connections "
+            f"({self.max_connections_per_host} vs {self.max_connections})",
+        )
+        _require(
+            self.max_response_bytes >= 1,
+            f"max_response_bytes must be >= 1, got {self.max_response_bytes}",
+        )
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
 class FrontierConfig:
     """Local frontier sizing and fairness settings.
 
@@ -288,6 +352,7 @@ class ApplicationConfig:
         redis: Coordination backend connection settings.
         bloom_filter: Seen-URL filter sizing.
         hash_ring: Consistent-hash ring sizing.
+        http: Outbound HTTP client settings.
         frontier: Local frontier sizing and fairness.
         rate_limiter: Per-domain politeness defaults.
         logging: Structured-logging settings.
@@ -298,6 +363,7 @@ class ApplicationConfig:
     redis: RedisConfig
     bloom_filter: BloomFilterConfig
     hash_ring: HashRingConfig
+    http: HttpConfig
     frontier: FrontierConfig
     rate_limiter: RateLimiterConfig
     logging: LoggingConfig

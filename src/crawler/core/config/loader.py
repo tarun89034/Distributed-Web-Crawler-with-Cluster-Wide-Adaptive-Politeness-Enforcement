@@ -15,6 +15,7 @@ from crawler.core.config.schema import (
     FrontierConfig,
     HashRingConfig,
     HeartbeatConfig,
+    HttpConfig,
     LogFormat,
     LoggingConfig,
     RateLimiterConfig,
@@ -42,6 +43,7 @@ class ConfigLoader:
             redis=self._load_redis(),
             bloom_filter=self._load_bloom_filter(),
             hash_ring=self._load_hash_ring(),
+            http=self._load_http(),
             frontier=self._load_frontier(),
             rate_limiter=self._load_rate_limiter(),
             logging=self._load_logging(),
@@ -52,7 +54,7 @@ class ConfigLoader:
             node_id=self._get("CRAWLER_NODE_ID", "node-local", str),
             max_depth=self._get("CRAWLER_MAX_DEPTH", 6, int),
             max_concurrent_fetches=self._get("CRAWLER_MAX_CONCURRENT_FETCHES", 32, int),
-            user_agent=self._get("CRAWLER_USER_AGENT", "DistributedCrawler/0.1", str),
+            user_agent=self._get("CRAWLER_USER_AGENT", "DistributedCrawler/1.0", str),
             request_timeout_seconds=self._get("CRAWLER_REQUEST_TIMEOUT_SECONDS", 30.0, float),
         )
 
@@ -92,6 +94,23 @@ class ConfigLoader:
     def _load_hash_ring(self) -> HashRingConfig:
         return HashRingConfig(
             virtual_nodes_per_node=self._get("CRAWLER_HASH_RING_VIRTUAL_NODES", 128, int),
+        )
+
+    def _load_http(self) -> HttpConfig:
+        return HttpConfig(
+            connect_timeout_seconds=self._get("CRAWLER_HTTP_CONNECT_TIMEOUT_SECONDS", 10.0, float),
+            read_timeout_seconds=self._get("CRAWLER_HTTP_READ_TIMEOUT_SECONDS", 30.0, float),
+            total_timeout_seconds=self._get("CRAWLER_HTTP_TOTAL_TIMEOUT_SECONDS", 60.0, float),
+            max_redirects=self._get("CRAWLER_HTTP_MAX_REDIRECTS", 10, int),
+            max_connections=self._get("CRAWLER_HTTP_MAX_CONNECTIONS", 100, int),
+            max_connections_per_host=self._get("CRAWLER_HTTP_MAX_CONNECTIONS_PER_HOST", 8, int),
+            max_response_bytes=self._get("CRAWLER_HTTP_MAX_RESPONSE_BYTES", 10 * 1024 * 1024, int),
+            accept=self._get(
+                "CRAWLER_HTTP_ACCEPT",
+                "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+                str,
+            ),
+            accept_language=self._get("CRAWLER_HTTP_ACCEPT_LANGUAGE", "en", str),
         )
 
     def _load_frontier(self) -> FrontierConfig:

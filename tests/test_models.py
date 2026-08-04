@@ -52,13 +52,21 @@ class TestModelConstruction:
 
     def test_fetch_result(self) -> None:
         result = FetchResult(
-            url=URL("https://example.com/"),
+            requested_url=URL("https://example.com/"),
+            final_url=URL("https://example.com/"),
             status_code=200,
+            headers={"Content-Type": "text/html"},
             body=b"<html></html>",
             content_type="text/html",
+            content_length=13,
+            elapsed_seconds=0.05,
             fetched_at=NOW,
         )
         assert result.status_code == 200
+        assert result.is_success
+        assert not result.was_redirected
+        # Header names are case-insensitive; lookups must not care.
+        assert result.header("content-type") == "text/html"
 
 
 class TestModelSemantics:

@@ -18,6 +18,7 @@ from crawler.core.config import (
 )
 from crawler.core.interfaces import (
     ConfigurationProvider,
+    Fetcher,
     HeartbeatRepository,
     RatePolicy,
     RateRepository,
@@ -26,6 +27,7 @@ from crawler.core.interfaces import (
 from crawler.core.logging import configure_logging
 from crawler.core.value_objects import NodeID
 from crawler.infrastructure.hashing import ConsistentHashRing, HashRingOwnershipResolver
+from crawler.infrastructure.http import AiohttpFetcher, HttpSessionProvider
 from crawler.infrastructure.persistence import (
     RedisConnectionProvider,
     RedisHeartbeatRepository,
@@ -54,9 +56,11 @@ class CompositionRoot:
 
     __slots__ = (
         "_config",
+        "_fetcher",
         "_frontier",
         "_hash_ring",
         "_heartbeat_repository",
+        "_http",
         "_local_node_id",
         "_ownership_resolver",
         "_ownership_service",
@@ -99,6 +103,11 @@ class CompositionRoot:
         self._routing_service = RoutingService(
             self._ownership_resolver, self._scheduler_service, self._local_node_id
         )
+
+        # Like Redis, the HTTP session is a resource acquisition and is
+        # deferred until something actually fetches.
+        self._http: HttpSessionProvider | None = None
+        self._fetcher: AiohttpFetcher | None = None
 
         self._redis: RedisConnectionProvider | None = None
         self._heartbeat_repository: RedisHeartbeatRepository | None = None
@@ -165,6 +174,23 @@ class CompositionRoot:
         return self._retry_policy
 
     @property
+    def http(self) -> HttpSessionProvider:
+        """The HTTP session provider, created on first access."""
+        if self._http is None:
+            self._http = HttpSessionProvider.from_config(self._config.http, self._config.crawler)
+        return self._http
+
+    @property
+    def fetcher(self) -> Fetcher:
+        """Downloads URLs over HTTP.
+
+        Annotated with the port: nothing above infrastructure sees aiohttp.
+        """
+        if self._fetcher is None:
+            self._fetcher = AiohttpFetcher(self.http, self._config.http, clock=system_clock)
+        return self._fetcher
+
+    @property
     def redis(self) -> RedisConnectionProvider:
         """The Redis connection provider, created on first access."""
         if self._redis is None:
@@ -209,8 +235,10 @@ class CompositionRoot:
     async def aclose(self) -> None:
         """Release every resource the root owns.
 
-        Idempotent, and a no-op when Redis was never reached.
+        Idempotent, and a no-op for resources that were never acquired.
         """
+        if self._http is not None:
+            await self._http.aclose()
         if self._redis is not None:
             await self._redis.aclose()
 

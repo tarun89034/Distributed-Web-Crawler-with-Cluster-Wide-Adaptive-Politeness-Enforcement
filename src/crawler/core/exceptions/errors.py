@@ -38,6 +38,26 @@ class NetworkError(CrawlerError):
     """Raised when a network operation (fetching, connections) fails."""
 
 
+class FetchTimeoutError(NetworkError):
+    """Raised when a fetch exceeds its connect, read, or total budget."""
+
+
+class TooManyRedirectsError(NetworkError):
+    """Raised when a fetch exceeds the configured redirect limit.
+
+    Distinct from a generic network failure: the server answered every
+    time, it just never stopped redirecting.
+    """
+
+
+class ResponseTooLargeError(NetworkError):
+    """Raised when a response body exceeds the configured size cap.
+
+    The body is abandoned mid-stream rather than buffered to completion, so
+    a hostile or misconfigured server cannot exhaust memory.
+    """
+
+
 class HashRingError(CrawlerError):
     """Raised when the consistent-hash ring cannot answer a query."""
 

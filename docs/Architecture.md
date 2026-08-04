@@ -612,6 +612,115 @@ than discovery, because queue latency is the operational signal worth
 watching. Taking a snapshot is O(1) in depth — 8 µs at a depth of 100,000 —
 so it is safe to poll.
 
+## The HTTP fetching layer
+
+The end of the pipeline: `SchedulerService.dispatch_next()` hands out a
+`QueueEntry`, and `AiohttpFetcher` turns it into a `FetchResult`. It
+downloads bytes. It does not interpret them.
+
+### Why the fetcher returns bytes
+
+Handing back `bytes` rather than `str` is a boundary, not an oversight.
+Deciding a page's character encoding needs several sources that disagree
+often: the `Content-Type` charset, a `<meta charset>` inside the document,
+a byte-order mark, and — when those are absent or wrong, which is common —
+a statistical guess. All of that requires *reading the document*, which is
+parsing.
+
+If the fetcher decoded, it would have to make that judgement with only the
+header available, and a wrong guess is unrecoverable: the original bytes are
+gone. Returning bytes keeps the fetcher honest about what actually arrived
+and leaves the decision to the component that can see the evidence.
+
+### Why the parser is a separate milestone
+
+Fetching and parsing fail in unrelated ways and scale differently. Fetching
+is I/O-bound, waits on other people's servers, and fails through timeouts and
+connection resets. Parsing is CPU-bound, depends only on the bytes in hand,
+and fails through malformed markup.
+
+Splitting them means parsing can be tested on fixture bytes with no network
+at all, the fetcher can be tested against a local server with no HTML
+knowledge, and — because parsing is CPU-bound — it can later be moved to an
+executor without touching the fetcher. Note that the `Parser` port is
+already synchronous while `Fetcher` is async, which is the same distinction
+expressed in the type signatures.
+
+### Statuses are answers, not failures
+
+A `404` and a `500` are returned as `FetchResult` values, not raised. The
+server answered; the crawler needs to record what it said. Only the
+*absence* of a response raises:
+
+| Condition | Outcome |
+|---|---|
+| Any HTTP status | `FetchResult` |
+| Connect/read/total timeout | `FetchTimeoutError` |
+| Redirect limit exceeded | `TooManyRedirectsError` |
+| Body over the size cap | `ResponseTooLargeError` |
+| Connection refused, DNS failure, protocol error | `NetworkError` |
+
+`aiohttp` is configured with `raise_for_status=False` precisely so a status
+never becomes an exception.
+
+### Why networking exceptions are translated
+
+No `aiohttp` exception escapes `infrastructure/http`. Everything surfaces as
+`NetworkError` or one of its subclasses, with the original chained as
+`__cause__` so the stack is still available.
+
+This is what makes the `Fetcher` port genuinely swappable. If application
+code caught `aiohttp.ClientError`, the port would be a fiction — swapping
+the client would break every call site, and the dependency on aiohttp would
+have leaked upward through the exception type rather than the interface. The
+same rule the Redis layer follows, for the same reason.
+
+**Cancellation is deliberately not translated.** `asyncio.CancelledError`
+inherits from `BaseException`, not `Exception`, and the `except` clauses name
+concrete client errors, so a cancelled fetch unwinds untouched instead of
+being logged as a failure and swallowed. A crawler that swallows cancellation
+cannot be shut down.
+
+### Why connection pooling matters
+
+A crawler sends many requests to the same host in sequence — that is what
+politeness *makes* it do. Without a pool, each one pays a fresh TCP
+handshake, and on HTTPS a fresh TLS negotiation too.
+
+Measured against a local server, where there is no network latency to hide
+the cost:
+
+| | Result |
+|---|---|
+| First fetch (cold) vs second (warm) | 1.61 ms → 0.54 ms |
+| 200 requests, pooled vs fresh connection each | 85 ms → 250 ms (**2.9× slower**) |
+
+Over a real network the gap is far larger, because a handshake costs a round
+trip rather than a loopback hop.
+
+One `ClientSession` is owned per process by `HttpSessionProvider`, created at
+the composition root and closed on shutdown — no module-level session and no
+global state, so two providers can coexist, which the tests rely on. The pool
+is capped twice: `max_connections` overall and a much smaller
+`max_connections_per_host`, so one slow host cannot consume the whole pool.
+
+### Bounded bodies
+
+Responses are streamed in chunks and abandoned the moment they exceed
+`CRAWLER_HTTP_MAX_RESPONSE_BYTES`, rather than buffered to completion and
+then rejected. The cap is measured *after* decompression, since that is what
+occupies memory — a small gzip stream can expand enormously, and a crawler
+that reads unbounded bodies from arbitrary servers is a memory bomb.
+
+### A note on redirect limits
+
+`aiohttp` raises once the redirect count *reaches* its `max_redirects`
+argument, so its parameter is one more than the number it will actually
+follow. The fetcher adds one when passing it through, so the configured
+value means what it says: with `max_redirects=5`, a five-hop chain succeeds
+and a six-hop chain raises. `tests/test_fetcher.py` pins both sides of that
+boundary.
+
 ## The Redis coordination layer
 
 Redis is a **coordination store**, not a database of record and not a
@@ -794,7 +903,8 @@ Each subsequent milestone fills in a hole that already has a shape:
 | Bloom filter | `infrastructure/persistence` | `BloomRepository` | none |
 | ~~Local politeness engine~~ ✅ | `infrastructure/scheduling` | `DispatchGate` | `PolitenessSnapshot` model, `Clock`, `dispatch_lookahead` |
 | Adaptive rate control (AIMD) | `infrastructure/scheduling` | `RatePolicy` | none — replaces `ConstantRatePolicy` |
-| Fetching & parsing | `infrastructure/http` | `Fetcher`, `Parser` | none |
+| ~~HTTP fetching~~ ✅ | `infrastructure/http` | `Fetcher` | `FetchResult` extended, `HttpConfig`, fetch events |
+| HTML parsing & link extraction | `infrastructure/http` | `Parser` | none |
 | Status/monitoring | `presentation/status` | `StatusReporter` | none (ring visualization already landed here) |
 | Event dispatcher | `infrastructure/messaging` | consumes `core.events` | none |
 

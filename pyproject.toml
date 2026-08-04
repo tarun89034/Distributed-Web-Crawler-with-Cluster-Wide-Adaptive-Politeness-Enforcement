@@ -5,6 +5,8 @@ description = "A distributed web crawler built on asyncio, Redis coordination, a
 readme = "README.md"
 requires-python = ">=3.13"
 dependencies = [
+    # Asynchronous HTTP client for the fetcher.
+    "aiohttp>=3.11",
     # Coordination store client; only the asyncio interface is used.
     "redis>=5.2",
 ]

@@ -81,6 +81,40 @@ class URLDequeued(DomainEvent):
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
+class FetchStarted(DomainEvent):
+    """A request was issued for a URL."""
+
+    url: URL
+    domain: DomainName
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class FetchCompleted(DomainEvent):
+    """A response was received in full.
+
+    Completion means the transfer finished, not that the server was happy:
+    a ``404`` is a completed fetch. Failure is reserved for the cases where
+    no response arrived.
+    """
+
+    url: URL
+    final_url: URL
+    status_code: int
+    elapsed_seconds: float
+    content_length: int
+    redirect_count: int
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class FetchFailed(DomainEvent):
+    """No response was obtained for a URL."""
+
+    url: URL
+    reason: str
+    elapsed_seconds: float
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
 class DispatchAllowed(DomainEvent):
     """Politeness cleared a candidate for dispatch."""
 

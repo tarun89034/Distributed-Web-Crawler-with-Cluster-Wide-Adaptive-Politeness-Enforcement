@@ -3,18 +3,27 @@
 from collections.abc import Sequence
 from typing import Protocol
 
-from crawler.core.models import FetchResult
+from crawler.core.models import FetchResult, QueueEntry
 from crawler.core.value_objects import URL
 
 
 class Fetcher(Protocol):
-    """Retrieves a URL over HTTP."""
+    """Retrieves a dispatched URL over HTTP.
 
-    async def fetch(self, url: URL) -> FetchResult:
-        """Fetch ``url`` and return the response.
+    Takes the :class:`QueueEntry` the scheduler hands out, so the fetcher
+    slots directly onto the end of the dispatch pipeline.
+    """
+
+    async def fetch(self, entry: QueueEntry) -> FetchResult:
+        """Fetch ``entry``'s URL and return the response.
+
+        A response is returned for every status the server produces,
+        including ``404`` and ``500``: those are answers, not failures.
+        Only the absence of a response raises.
 
         Raises:
-            NetworkError: If the request fails or times out.
+            NetworkError: If no response could be obtained — connection
+                failure, timeout, too many redirects, or an oversized body.
         """
         ...
 

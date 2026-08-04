@@ -9,6 +9,7 @@ from crawler.core.exceptions.errors import (
     BloomFilterError,
     ConfigurationError,
     CrawlerError,
+    FetchTimeoutError,
     FrontierError,
     FrontierFullError,
     HashRingError,
@@ -17,6 +18,8 @@ from crawler.core.exceptions.errors import (
     OwnershipError,
     PersistenceError,
     RateLimiterError,
+    ResponseTooLargeError,
+    TooManyRedirectsError,
     ValidationError,
 )
 
@@ -24,6 +27,7 @@ __all__ = [
     "BloomFilterError",
     "ConfigurationError",
     "CrawlerError",
+    "FetchTimeoutError",
     "FrontierError",
     "FrontierFullError",
     "HashRingError",
@@ -32,5 +36,7 @@ __all__ = [
     "OwnershipError",
     "PersistenceError",
     "RateLimiterError",
+    "ResponseTooLargeError",
+    "TooManyRedirectsError",
     "ValidationError",
 ]

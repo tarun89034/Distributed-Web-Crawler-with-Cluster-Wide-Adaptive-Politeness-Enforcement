@@ -5,10 +5,13 @@ from collections.abc import AsyncIterator, Iterator
 
 import pytest
 import pytest_asyncio
+from aiohttp import web
 from redis.asyncio import Redis
 
-from crawler.core.config import RedisConfig
+from crawler.core.config import CrawlerConfig, HttpConfig, RedisConfig
+from crawler.infrastructure.http import AiohttpFetcher, HttpSessionProvider
 from crawler.infrastructure.persistence import RedisConnectionProvider, RetryPolicy
+from tests.http_support import build_app
 from tests.redis_support import (
     TEST_REDIS_URL_VAR,
     RedisBackend,
@@ -81,6 +84,65 @@ def retry_policy() -> RetryPolicy:
         max_delay_seconds=0.01,
         jitter=False,
     )
+
+
+@pytest_asyncio.fixture
+async def http_server() -> AsyncIterator[str]:
+    """Start an ephemeral HTTP server and yield its base URL.
+
+    Bound to port 0, so runs never collide on a fixed port.
+    """
+    # A short shutdown timeout so teardown does not wait out the handlers
+    # that stall deliberately for the timeout tests.
+    runner = web.AppRunner(build_app(), shutdown_timeout=0.1)
+    await runner.setup()
+    site = web.TCPSite(runner, "127.0.0.1", 0)
+    await site.start()
+    try:
+        address = runner.addresses[0]
+        yield f"http://127.0.0.1:{address[1]}"
+    finally:
+        await runner.cleanup()
+
+
+@pytest.fixture
+def http_config() -> HttpConfig:
+    """HTTP settings with short timeouts, so failure tests stay fast."""
+    return HttpConfig(
+        connect_timeout_seconds=2.0,
+        read_timeout_seconds=1.0,
+        total_timeout_seconds=3.0,
+        max_redirects=5,
+        max_connections=50,
+        max_connections_per_host=8,
+        max_response_bytes=2 * 1024 * 1024,
+        accept="text/html,*/*;q=0.8",
+        accept_language="en",
+    )
+
+
+@pytest.fixture
+def crawler_config() -> CrawlerConfig:
+    """Crawler identity settings, chiefly the User-Agent under test."""
+    return CrawlerConfig(
+        node_id="node-test",
+        max_depth=3,
+        max_concurrent_fetches=8,
+        user_agent="DistributedCrawler/1.0",
+        request_timeout_seconds=5.0,
+    )
+
+
+@pytest_asyncio.fixture
+async def fetcher(
+    http_config: HttpConfig, crawler_config: CrawlerConfig
+) -> AsyncIterator[AiohttpFetcher]:
+    """Yield a fetcher over its own session, closed on teardown."""
+    provider = HttpSessionProvider.from_config(http_config, crawler_config)
+    try:
+        yield AiohttpFetcher(provider, http_config)
+    finally:
+        await provider.aclose()
 
 
 @pytest.fixture

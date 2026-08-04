@@ -3,12 +3,11 @@
 A horizontally scalable web crawler coordinated through Redis, consistent
 hashing, and per-domain rate limiting.
 
-**Status: Milestone 5 — local politeness engine.** A discovered URL is
-normalised, routed to its owning node, queued in a bounded local frontier,
-ordered by priority with deterministic ageing, and now gated by a per-domain
-token bucket before dispatch. Rate-limited URLs stay queued while other
-domains proceed, and `Retry-After` deadlines override available tokens. No
-fetching, parsing, adaptive rates, or failure recovery yet. See
+**Status: Milestone 6 — HTTP fetching.** A discovered URL is normalised,
+routed to its owning node, queued in a bounded local frontier, ordered by
+priority with deterministic ageing, gated by a per-domain token bucket, and
+now **fetched over HTTP**. The fetcher returns raw bytes; parsing, link
+extraction, adaptive rates, and failure recovery are still to come. See
 [docs/Architecture.md](docs/Architecture.md) for the design.
 
 ## The pipeline
@@ -23,7 +22,9 @@ URL discovered → normalise → resolve owner (local ring)
                         ↓                (prepared, not sent)
         inspect → decide → consume
                         ↓
-                    dispatch → Fetcher (later milestone)
+                    dispatch → Fetcher → FetchResult (raw bytes)
+                                            ↓
+                                     Parser (later milestone)
 ```
 
 Dispatch inspects a window of `DispatchCandidate`s without consuming any,
@@ -154,6 +155,17 @@ Benchmark the politeness engine (1k and 10k domains):
 uv run python scripts/benchmark_politeness.py
 ```
 
+Benchmark the fetcher (starts its own local server):
+
+```sh
+uv run python scripts/benchmark_fetcher.py
+```
+
+Measured against a local server: warm fetch 0.54 ms, 1,000 sequential
+fetches at 2,700 req/s, 100 concurrent in 64 ms. Connection pooling is worth
+**2.9×** even on loopback, where there is no network latency to hide a
+handshake.
+
 Measured: eligibility check 0.7 µs, token consume 5.6 µs, full dispatch
 decision over a 32-candidate window 48 µs — flat from 1,000 to 10,000
 domains, since cost scales with the window, not the domain count.
@@ -247,6 +259,14 @@ development. Key variables:
 | `CRAWLER_RATE_DEFAULT_RPS` | `1.0` | Default per-domain request rate (token refill) |
 | `CRAWLER_RATE_BURST_CAPACITY` | `5` | Per-domain burst allowance (bucket capacity) |
 | `CRAWLER_RATE_DISPATCH_LOOKAHEAD` | `32` | Candidates inspected per dispatch, for skipping blocked domains |
+| `CRAWLER_USER_AGENT` | `DistributedCrawler/1.0` | Identifies the crawler to every site |
+| `CRAWLER_HTTP_CONNECT_TIMEOUT_SECONDS` | `10.0` | Budget for establishing a connection |
+| `CRAWLER_HTTP_READ_TIMEOUT_SECONDS` | `30.0` | Budget for any single socket read |
+| `CRAWLER_HTTP_TOTAL_TIMEOUT_SECONDS` | `60.0` | Budget for the whole request |
+| `CRAWLER_HTTP_MAX_REDIRECTS` | `10` | Redirects followed before giving up |
+| `CRAWLER_HTTP_MAX_CONNECTIONS` | `100` | Total pooled connections |
+| `CRAWLER_HTTP_MAX_CONNECTIONS_PER_HOST` | `8` | Pooled connections to any one host |
+| `CRAWLER_HTTP_MAX_RESPONSE_BYTES` | `10485760` | Largest body accepted, after decompression |
 | `CRAWLER_LOG_LEVEL` / `CRAWLER_LOG_FORMAT` | `INFO` / `json` | Structured logging |
 
 The full set, with validation rules, lives in
@@ -265,8 +285,9 @@ src/crawler/
                    connection pool, retry, JSON serialization
     scheduling/    LocalFrontier (bounded priority queue with ageing),
                    TokenBucket, PolitenessController — per-domain gating
-    http/          filled in by later milestones
-    messaging/     ''
+    http/          AiohttpFetcher, HttpSessionProvider — async fetching
+                   with a pooled session; Parser arrives later
+    messaging/     filled in by later milestones
   presentation/
     cli/           `crawler` console script
     status/        RingVisualizer — ASCII ring rendering
