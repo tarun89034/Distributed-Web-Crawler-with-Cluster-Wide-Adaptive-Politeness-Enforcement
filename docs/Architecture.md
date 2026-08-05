@@ -1733,6 +1733,73 @@ comparison. A node that stops publishing disappears when its TTL expires,
 with no reaper process and no clock comparison between machines — which is
 what keeps this layer free of the one bug that plagues liveness code.
 
+### Why `MembershipDiff` exists separately from failure detection
+
+A snapshot answers *who was there*. Nothing watching a cluster actually asks
+that — it asks *what moved*. `MembershipDiff` is that second answer,
+computed once per observation from the pair of snapshots:
+
+```
+previous snapshot ─┐
+                   ├──▶ MembershipDiff ── added_nodes
+current snapshot ──┘                   ── removed_nodes
+                                       ── status_changes
+```
+
+The comparison could have lived inside a future failure detector, which
+would have kept a history of snapshots and re-derived the difference each
+time it ran. Separating it is worth the extra type for three reasons.
+
+**Comparing and judging have different stability.** *What changed* is
+arithmetic: a set difference over two immutable observations, with exactly
+one right answer and nothing to configure. *Whether a change means something
+is wrong* is policy — how long an absence must persist, how many observations
+must agree, whether one observer's reading is enough to act on. Policy is the
+part that gets tuned and rewritten. Fusing them would put every timeout
+adjustment in the same file as the set arithmetic, and each such change would
+risk the part that was already correct.
+
+**More than one consumer wants the comparison.** A status endpoint, a metrics
+exporter, and an audit log all want to know what moved, and none of them
+wants a verdict. If the comparison lived inside the detector, each would
+either re-implement it — three chances to disagree about what "changed"
+means — or import a failure detector to get at a set difference, inheriting a
+policy it never asked for.
+
+**It makes the detector small enough to be obviously right.** A detector that
+consumes diffs holds a short history and applies its thresholds. A detector
+that also compares snapshots has to be tested for both, and its comparison
+bugs would look like policy bugs.
+
+So the split is: **`MembershipMonitor` computes what changed;
+`FailureDetector` decides whether those changes indicate failure.**
+
+Three things follow from that, and each is asserted rather than assumed:
+
+- **The diff interprets nothing.** `removed_nodes` means absent from this
+  observation — not failed, for all the reasons `NodeDisappeared` sets out.
+  `test_it_carries_no_verdict_fields` pins the field set, and
+  `test_it_makes_no_liveness_decision` scans the class for `DEAD`,
+  `SUSPECTED`, `timeout`, `liveness`, and `reassign`.
+- **The events are derived from the diff**, not from a second comparison, so
+  `NodeAppeared`/`NodeDisappeared` and `latest_diff` cannot disagree about
+  what changed. `test_the_diff_agrees_with_the_events_that_were_logged`
+  checks them against each other.
+- **A status change emits no event.** The diff carries `status_changes`
+  because a node's declaration moving from `ACTIVE` to anything else is a
+  fact worth recording — but what that *means* is a judgement, so nothing is
+  logged and no event is defined for it. It waits in the diff for a detector.
+
+`status_changes` covers only nodes present in **both** snapshots. A node that
+arrived has no earlier declaration to have changed from, and one that left
+has no current one; their *presence* changed, not their declaration, and
+conflating the two would double-count every arrival.
+
+Computing the diff is pure and cheap — it is the `snapshot compare` row in
+the measurements above, ~30 µs at 100 nodes — so the monitor computes it on
+every observation and hands the same object to every consumer rather than
+having each recompute it.
+
 ### How the next milestone consumes a snapshot
 
 Failure detection does not need new plumbing. It needs a policy that reads
@@ -1741,15 +1808,16 @@ the stream this layer already produces:
 | It already has | What detection adds |
 |---|---|
 | `MembershipSnapshot` per observation, immutable and timestamped | A rule over a *sequence* of them |
-| `disappeared_since(previous)` | How many consecutive absences count as suspicion |
+| `MembershipDiff` per observation — added, removed, status changes | The judgement that a removal is a failure |
 | `age_of(node)` and `oldest_heartbeat` | Comparison against `liveness_timeout_seconds`, already in configuration and already unused |
 | `NodeStatus` with `SUSPECTED` and `DEAD` | The transition that assigns them |
 | `NodeDisappeared` as a fact | `NodeLeft` as a verdict, and `OwnershipChanged` as the consequence |
 
 Concretely, a detector subscribes to observations rather than to the store.
-It keeps a short history of snapshots, applies its timeout to
-`age_of(node_id)`, promotes a node to `SUSPECTED` after one threshold and
-`DEAD` after another, and only then calls `OwnershipService.remove_node` —
+It reads `latest_diff` instead of comparing snapshots itself, keeps a short
+history of those diffs, applies its timeout to `age_of(node_id)`, promotes a
+node to `SUSPECTED` after one threshold and `DEAD` after another, and only
+then calls `OwnershipService.remove_node` —
 which already exists, and whose effect on the ring is already tested. The
 ring recomputes, ~1/N of domains move onto surviving nodes, and the existing
 consistent-hashing guarantees do the rest.

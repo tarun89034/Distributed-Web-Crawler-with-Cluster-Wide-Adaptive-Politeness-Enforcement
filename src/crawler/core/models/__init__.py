@@ -14,7 +14,11 @@ from crawler.core.models.forwarding import ForwardingEnvelope, ForwardingResult
 from crawler.core.models.frontier import FrontierSnapshot, QueueEntry
 from crawler.core.models.hashing import RingSnapshot, VirtualNode
 from crawler.core.models.heartbeat import UNKNOWN_VERSION, Heartbeat
-from crawler.core.models.membership import MembershipSnapshot
+from crawler.core.models.membership import (
+    MembershipDiff,
+    MembershipSnapshot,
+    NodeStatusChange,
+)
 from crawler.core.models.node import NodeInfo
 from crawler.core.models.ownership import Ownership
 from crawler.core.models.parse import ParseResult
@@ -35,8 +39,10 @@ __all__ = [
     "ForwardingResult",
     "FrontierSnapshot",
     "Heartbeat",
+    "MembershipDiff",
     "MembershipSnapshot",
     "NodeInfo",
+    "NodeStatusChange",
     "Ownership",
     "ParseResult",
     "PolitenessSnapshot",

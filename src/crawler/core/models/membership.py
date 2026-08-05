@@ -1,4 +1,4 @@
-"""The :class:`MembershipSnapshot` model."""
+"""Membership models: what the cluster looked like, and what changed."""
 
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
@@ -165,6 +165,147 @@ class MembershipSnapshot:
         if previous is None:
             return ()
         return tuple(node for node in previous.heartbeats if node not in self.heartbeats)
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class NodeStatusChange:
+    """A node that stayed in the cluster but changed what it says about itself.
+
+    Distinct from an arrival or a departure: the node was observed both
+    times, so this is a change in its *declaration*, not in its presence.
+
+    Attributes:
+        node_id: The node that changed.
+        previous: What it declared in the earlier observation.
+        current: What it declares now.
+    """
+
+    node_id: NodeID
+    previous: NodeStatus
+    current: NodeStatus
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class MembershipDiff:
+    """What changed between two observations of the cluster.
+
+    A snapshot answers "who was there?"; a diff answers "what moved?". The
+    second question is the one anything watching the cluster actually asks,
+    and computing it once — here, from the pair of snapshots — means every
+    consumer sees the same answer rather than each re-deriving it.
+
+    **Why this exists separately from failure detection.** The comparison and
+    the verdict are different jobs with different stability. *What changed*
+    is arithmetic: set difference over two immutable observations, with
+    exactly one right answer and no configuration. *Whether a change means
+    something is wrong* is policy: how long an absence must persist, how many
+    observations must agree, whether one observer's reading is enough to act
+    on. Policy is the part that gets tuned and rewritten; arithmetic is not.
+
+    Leaving the comparison inside a detector would fuse the two. Every change
+    to a timeout rule would touch the code that computes set differences, and
+    a second consumer — a status endpoint, a metrics exporter, an audit log —
+    would have to re-implement the comparison or import the detector to get
+    at it. Separating them means the detector consumes this and adds only its
+    judgement, and anything else that wants to know what changed can have it
+    without inheriting a policy it did not ask for.
+
+    So nothing here interprets. ``removed_nodes`` lists nodes absent from the
+    current observation — **absent, not failed**, for all the reasons
+    :class:`~crawler.core.events.NodeDisappeared` sets out. A diff records
+    the movement and stops.
+
+    Attributes:
+        previous_snapshot: The earlier observation, or ``None`` when this is
+            the first one taken.
+        current_snapshot: The observation just taken.
+        added_nodes: Nodes present now and absent before, in identifier
+            order. On a first observation every node is added — there is no
+            earlier state for them to have been present in.
+        removed_nodes: Nodes present before and absent now, in identifier
+            order.
+        status_changes: Nodes observed in *both* snapshots whose declared
+            status differs. A node that arrived or left is not a status
+            change; its presence changed, not its declaration.
+    """
+
+    previous_snapshot: "MembershipSnapshot | None"
+    current_snapshot: MembershipSnapshot
+    added_nodes: tuple[NodeID, ...] = ()
+    removed_nodes: tuple[NodeID, ...] = ()
+    status_changes: tuple[NodeStatusChange, ...] = ()
+
+    @classmethod
+    def between(
+        cls, previous: "MembershipSnapshot | None", current: MembershipSnapshot
+    ) -> "MembershipDiff":
+        """Return the changes from ``previous`` to ``current``.
+
+        Pure: it reads two immutable snapshots and writes nothing. Calling it
+        twice with the same pair yields the same answer, which is what lets a
+        diff be recomputed, cached, or discarded freely.
+        """
+        return cls(
+            previous_snapshot=previous,
+            current_snapshot=current,
+            added_nodes=current.appeared_since(previous),
+            removed_nodes=current.disappeared_since(previous),
+            status_changes=_status_changes(previous, current),
+        )
+
+    @property
+    def observed_at(self) -> datetime:
+        """When the current observation was taken."""
+        return self.current_snapshot.observed_at
+
+    @property
+    def cluster_size(self) -> int:
+        """How many nodes were observed after these changes."""
+        return self.current_snapshot.cluster_size
+
+    @property
+    def is_first_observation(self) -> bool:
+        """Whether there was no earlier snapshot to compare against."""
+        return self.previous_snapshot is None
+
+    @property
+    def has_changes(self) -> bool:
+        """Whether anything moved at all.
+
+        ``False`` is a useful, ordinary answer: a healthy cluster reports it
+        on nearly every observation.
+        """
+        return bool(self.added_nodes or self.removed_nodes or self.status_changes)
+
+    @property
+    def changed_nodes(self) -> tuple[NodeID, ...]:
+        """Every node touched by this diff, in identifier order."""
+        touched = {*self.added_nodes, *self.removed_nodes}
+        touched.update(change.node_id for change in self.status_changes)
+        return tuple(sorted(touched, key=_by_value))
+
+    def status_change_for(self, node_id: NodeID) -> NodeStatusChange | None:
+        """Return ``node_id``'s status change, or ``None`` if it did not change."""
+        for change in self.status_changes:
+            if change.node_id == node_id:
+                return change
+        return None
+
+
+def _status_changes(
+    previous: "MembershipSnapshot | None", current: MembershipSnapshot
+) -> tuple[NodeStatusChange, ...]:
+    """Return declaration changes among nodes observed in both snapshots."""
+    if previous is None:
+        return ()
+    changes = []
+    for node_id, heartbeat in current.heartbeats.items():
+        before = previous.heartbeat_for(node_id)
+        if before is not None and before.status is not heartbeat.status:
+            changes.append(
+                NodeStatusChange(node_id=node_id, previous=before.status, current=heartbeat.status)
+            )
+    return tuple(changes)
 
 
 def _by_value(node_id: NodeID) -> str:

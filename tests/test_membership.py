@@ -25,7 +25,13 @@ from crawler.core.events import (
     NodeDisappeared,
 )
 from crawler.core.exceptions import ConfigurationError, PersistenceError
-from crawler.core.models import UNKNOWN_VERSION, Heartbeat, MembershipSnapshot
+from crawler.core.models import (
+    UNKNOWN_VERSION,
+    Heartbeat,
+    MembershipDiff,
+    MembershipSnapshot,
+    NodeStatusChange,
+)
 from crawler.core.value_objects import NodeID
 from crawler.infrastructure.persistence import (
     RedisConnectionProvider,
@@ -500,6 +506,309 @@ class TestNodeAppearanceAndDisappearance:
         snapshot = await monitor.observe()
 
         assert snapshot.active_nodes == (NODE_A,)
+
+
+class TestMembershipDiff:
+    """What changed between two observations — computed once, judged never."""
+
+    def test_an_added_node_is_reported(self) -> None:
+        previous = a_snapshot(a_heartbeat("node-a"))
+        current = a_snapshot(a_heartbeat("node-a"), a_heartbeat("node-b"))
+
+        diff = MembershipDiff.between(previous, current)
+
+        assert diff.added_nodes == (NODE_B,)
+        assert diff.removed_nodes == ()
+        assert diff.status_changes == ()
+        assert diff.has_changes is True
+
+    def test_a_removed_node_is_reported(self) -> None:
+        previous = a_snapshot(a_heartbeat("node-a"), a_heartbeat("node-b"))
+        current = a_snapshot(a_heartbeat("node-a"))
+
+        diff = MembershipDiff.between(previous, current)
+
+        assert diff.removed_nodes == (NODE_B,)
+        assert diff.added_nodes == ()
+        assert diff.status_changes == ()
+
+    def test_a_status_update_is_reported(self) -> None:
+        previous = a_snapshot(a_heartbeat("node-a", status=NodeStatus.ACTIVE))
+        current = a_snapshot(a_heartbeat("node-a", status=NodeStatus.SUSPECTED))
+
+        diff = MembershipDiff.between(previous, current)
+
+        assert diff.status_changes == (
+            NodeStatusChange(
+                node_id=NODE_A, previous=NodeStatus.ACTIVE, current=NodeStatus.SUSPECTED
+            ),
+        )
+        assert diff.added_nodes == ()
+        assert diff.removed_nodes == ()
+        assert diff.has_changes is True
+
+    def test_no_changes_is_an_ordinary_answer(self) -> None:
+        # A healthy cluster reports this on nearly every observation.
+        previous = a_snapshot(a_heartbeat("node-a"), a_heartbeat("node-b"))
+        current = a_snapshot(a_heartbeat("node-a", sequence=9), a_heartbeat("node-b", sequence=9))
+
+        diff = MembershipDiff.between(previous, current)
+
+        assert diff.added_nodes == ()
+        assert diff.removed_nodes == ()
+        assert diff.status_changes == ()
+        assert diff.has_changes is False
+        assert diff.changed_nodes == ()
+
+    def test_all_three_kinds_of_change_at_once(self) -> None:
+        previous = a_snapshot(
+            a_heartbeat("node-a", status=NodeStatus.ACTIVE), a_heartbeat("node-c")
+        )
+        current = a_snapshot(
+            a_heartbeat("node-a", status=NodeStatus.SUSPECTED), a_heartbeat("node-b")
+        )
+
+        diff = MembershipDiff.between(previous, current)
+
+        assert diff.added_nodes == (NODE_B,)
+        assert diff.removed_nodes == (NODE_C,)
+        assert [c.node_id for c in diff.status_changes] == [NODE_A]
+        assert diff.changed_nodes == (NODE_A, NODE_B, NODE_C)
+
+    def test_an_arrival_is_not_also_a_status_change(self) -> None:
+        # Its presence changed, not its declaration — there is no earlier
+        # declaration for it to have changed from.
+        previous = a_snapshot(a_heartbeat("node-a"))
+        current = a_snapshot(
+            a_heartbeat("node-a"), a_heartbeat("node-b", status=NodeStatus.SUSPECTED)
+        )
+
+        diff = MembershipDiff.between(previous, current)
+
+        assert diff.added_nodes == (NODE_B,)
+        assert diff.status_changes == ()
+
+    def test_a_departure_is_not_also_a_status_change(self) -> None:
+        previous = a_snapshot(
+            a_heartbeat("node-a"), a_heartbeat("node-b", status=NodeStatus.SUSPECTED)
+        )
+        current = a_snapshot(a_heartbeat("node-a"))
+
+        diff = MembershipDiff.between(previous, current)
+
+        assert diff.removed_nodes == (NODE_B,)
+        assert diff.status_changes == ()
+
+    def test_the_first_observation_adds_everything(self) -> None:
+        current = a_snapshot(a_heartbeat("node-a"), a_heartbeat("node-b"))
+
+        diff = MembershipDiff.between(None, current)
+
+        assert diff.is_first_observation is True
+        assert diff.added_nodes == (NODE_A, NODE_B)
+        assert diff.removed_nodes == ()
+        # Nothing to have changed from, so no status change is inferable.
+        assert diff.status_changes == ()
+
+    def test_it_carries_both_snapshots(self) -> None:
+        previous = a_snapshot(a_heartbeat("node-a"), observed_at=START)
+        current = a_snapshot(a_heartbeat("node-b"), observed_at=START + timedelta(seconds=10))
+
+        diff = MembershipDiff.between(previous, current)
+
+        assert diff.previous_snapshot is previous
+        assert diff.current_snapshot is current
+        assert diff.observed_at == START + timedelta(seconds=10)
+        assert diff.cluster_size == 1
+
+    def test_it_is_immutable(self) -> None:
+        diff = MembershipDiff.between(None, a_snapshot(a_heartbeat("node-a")))
+        with pytest.raises(dataclasses.FrozenInstanceError):
+            diff.added_nodes = ()  # type: ignore[misc]
+
+    def test_a_status_change_is_immutable(self) -> None:
+        change = NodeStatusChange(
+            node_id=NODE_A, previous=NodeStatus.ACTIVE, current=NodeStatus.SUSPECTED
+        )
+        with pytest.raises(dataclasses.FrozenInstanceError):
+            change.current = NodeStatus.DEAD  # type: ignore[misc]
+
+    def test_computing_it_is_pure(self) -> None:
+        # Callable twice on the same pair with the same answer, and neither
+        # snapshot is touched.
+        previous = a_snapshot(a_heartbeat("node-a"))
+        current = a_snapshot(a_heartbeat("node-b"))
+
+        first = MembershipDiff.between(previous, current)
+        second = MembershipDiff.between(previous, current)
+
+        assert first == second
+        assert previous.active_nodes == (NODE_A,)
+        assert current.active_nodes == (NODE_B,)
+
+    def test_a_named_status_change_is_retrievable(self) -> None:
+        previous = a_snapshot(a_heartbeat("node-a", status=NodeStatus.ACTIVE))
+        current = a_snapshot(a_heartbeat("node-a", status=NodeStatus.SUSPECTED))
+
+        diff = MembershipDiff.between(previous, current)
+
+        change = diff.status_change_for(NODE_A)
+        assert change is not None
+        assert (change.previous, change.current) == (NodeStatus.ACTIVE, NodeStatus.SUSPECTED)
+        assert diff.status_change_for(NODE_B) is None
+
+    def test_it_carries_no_verdict_fields(self) -> None:
+        # A diff records movement. Whether movement means failure is a
+        # judgement, and this model makes none.
+        fields = {field.name for field in dataclasses.fields(MembershipDiff)}
+        assert fields == {
+            "previous_snapshot",
+            "current_snapshot",
+            "added_nodes",
+            "removed_nodes",
+            "status_changes",
+        }
+
+    def test_it_makes_no_liveness_decision(self) -> None:
+        assert_absent_from_code(
+            MembershipDiff, "DEAD", "SUSPECTED", "timeout", "liveness", "reassign"
+        )
+
+
+class TestMonitorComputesTheDiff:
+    async def test_it_is_available_after_every_observation(
+        self, monitor: MembershipMonitor, repository: FakeHeartbeatRepository
+    ) -> None:
+        # Captured rather than asserted in place: mypy narrows a property to
+        # a literal after `is None`, and cannot know `observe()` changes it.
+        before = monitor.latest_diff
+
+        await repository.publish_heartbeat(a_heartbeat("node-a"))
+        await monitor.observe()
+
+        diff = monitor.latest_diff
+        assert before is None
+        assert diff is not None
+        assert diff.added_nodes == (NODE_A,)
+        assert diff.is_first_observation is True
+
+    async def test_it_reports_an_added_node(
+        self, monitor: MembershipMonitor, repository: FakeHeartbeatRepository
+    ) -> None:
+        await repository.publish_heartbeat(a_heartbeat("node-a"))
+        await monitor.observe()
+
+        await repository.publish_heartbeat(a_heartbeat("node-b"))
+        await monitor.observe()
+
+        assert monitor.latest_diff is not None
+        assert monitor.latest_diff.added_nodes == (NODE_B,)
+        assert monitor.latest_diff.removed_nodes == ()
+
+    async def test_it_reports_a_removed_node(
+        self, monitor: MembershipMonitor, repository: FakeHeartbeatRepository
+    ) -> None:
+        await repository.publish_heartbeat(a_heartbeat("node-a"))
+        await repository.publish_heartbeat(a_heartbeat("node-b"))
+        await monitor.observe()
+
+        await repository.delete_heartbeat(NODE_B)
+        await monitor.observe()
+
+        assert monitor.latest_diff is not None
+        assert monitor.latest_diff.removed_nodes == (NODE_B,)
+
+    async def test_it_reports_a_status_update(
+        self, monitor: MembershipMonitor, repository: FakeHeartbeatRepository
+    ) -> None:
+        await repository.publish_heartbeat(a_heartbeat("node-a", status=NodeStatus.ACTIVE))
+        await monitor.observe()
+
+        await repository.publish_heartbeat(
+            a_heartbeat("node-a", sequence=2, status=NodeStatus.SUSPECTED)
+        )
+        await monitor.observe()
+
+        diff = monitor.latest_diff
+        assert diff is not None
+        assert [c.node_id for c in diff.status_changes] == [NODE_A]
+        assert diff.status_changes[0].current is NodeStatus.SUSPECTED
+        assert diff.added_nodes == ()
+        assert diff.removed_nodes == ()
+
+    async def test_it_reports_no_changes_when_nothing_moved(
+        self, monitor: MembershipMonitor, repository: FakeHeartbeatRepository
+    ) -> None:
+        await repository.publish_heartbeat(a_heartbeat("node-a"))
+        await monitor.observe()
+        await monitor.observe()
+
+        assert monitor.latest_diff is not None
+        assert monitor.latest_diff.has_changes is False
+
+    async def test_the_diff_agrees_with_the_events_that_were_logged(
+        self,
+        monitor: MembershipMonitor,
+        repository: FakeHeartbeatRepository,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        # The events are derived from the diff, so the two cannot disagree
+        # about what changed.
+        await repository.publish_heartbeat(a_heartbeat("node-a"))
+        await monitor.observe()
+        await repository.publish_heartbeat(a_heartbeat("node-b"))
+        await repository.delete_heartbeat(NODE_A)
+
+        caplog.clear()
+        with caplog.at_level("INFO"):
+            await monitor.observe()
+
+        appeared = [vars(r)["node_id"] for r in caplog.records if r.msg == "node appeared"]
+        missing = [
+            vars(r)["node_id"]
+            for r in caplog.records
+            if r.msg == "node missing from latest observation"
+        ]
+        diff = monitor.latest_diff
+        assert diff is not None
+        assert appeared == [node.value for node in diff.added_nodes]
+        assert missing == [node.value for node in diff.removed_nodes]
+
+    async def test_a_status_change_emits_no_event(
+        self,
+        monitor: MembershipMonitor,
+        repository: FakeHeartbeatRepository,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        # Deliberate: what a changed declaration *means* is a judgement, and
+        # this layer makes none. The diff carries it for a later detector.
+        await repository.publish_heartbeat(a_heartbeat("node-a", status=NodeStatus.ACTIVE))
+        await monitor.observe()
+        await repository.publish_heartbeat(
+            a_heartbeat("node-a", sequence=2, status=NodeStatus.SUSPECTED)
+        )
+
+        caplog.clear()
+        with caplog.at_level("DEBUG"):
+            await monitor.observe()
+
+        assert not [r for r in caplog.records if r.msg == "node appeared"]
+        assert not [r for r in caplog.records if r.msg == "node missing from latest observation"]
+        assert monitor.latest_diff is not None
+        assert monitor.latest_diff.status_changes
+
+    async def test_a_failed_read_leaves_the_previous_diff_alone(
+        self, monitor: MembershipMonitor, repository: FakeHeartbeatRepository
+    ) -> None:
+        await repository.publish_heartbeat(a_heartbeat("node-a"))
+        await monitor.observe()
+        good = monitor.latest_diff
+
+        repository.fail_on_scan = PersistenceError("store unreachable")
+        with pytest.raises(PersistenceError):
+            await monitor.observe()
+
+        assert monitor.latest_diff is good
 
 
 class TestMultipleNodes:

@@ -7,7 +7,7 @@ from crawler.core.clock import Clock, system_clock
 from crawler.core.events import MembershipObserved, NodeAppeared, NodeDisappeared
 from crawler.core.interfaces import HeartbeatRepository
 from crawler.core.logging import get_logger
-from crawler.core.models import MembershipSnapshot
+from crawler.core.models import MembershipDiff, MembershipSnapshot
 from crawler.core.value_objects import NodeID
 
 _logger = get_logger(__name__)
@@ -60,11 +60,25 @@ class MembershipMonitor:
         self._repository = repository
         self._clock = clock if clock is not None else system_clock
         self._latest: MembershipSnapshot | None = None
+        self._latest_diff: MembershipDiff | None = None
 
     @property
     def latest(self) -> MembershipSnapshot | None:
         """The most recent snapshot, or ``None`` before the first observation."""
         return self._latest
+
+    @property
+    def latest_diff(self) -> MembershipDiff | None:
+        """What changed at the most recent observation, or ``None`` before it.
+
+        Computed once per observation and handed out rather than recomputed:
+        a status surface, a metrics exporter, and a future failure detector
+        all want the same answer, and each re-deriving it would be three
+        copies of one comparison. The diff interprets nothing — see
+        :class:`~crawler.core.models.MembershipDiff` for why comparing and
+        judging are deliberately different jobs.
+        """
+        return self._latest_diff
 
     async def observe(self) -> MembershipSnapshot:
         """Take one observation of the cluster and return it.
@@ -89,20 +103,29 @@ class MembershipMonitor:
         elapsed = time.perf_counter() - started
 
         snapshot = MembershipSnapshot.of(heartbeats, observed_at=self._clock())
-        previous = self._latest
-        self._report_changes(snapshot, previous)
+        diff = MembershipDiff.between(self._latest, snapshot)
+        self._report_changes(diff)
         self._report_observation(snapshot, elapsed)
         self._latest = snapshot
+        self._latest_diff = diff
         return snapshot
 
-    def _report_changes(
-        self, snapshot: MembershipSnapshot, previous: MembershipSnapshot | None
-    ) -> None:
-        """Record which nodes entered and left the observation."""
-        for node_id in snapshot.appeared_since(previous):
-            self._report_appearance(node_id, snapshot, first=previous is None)
-        for node_id in snapshot.disappeared_since(previous):
-            self._report_disappearance(node_id, snapshot, previous)
+    def _report_changes(self, diff: MembershipDiff) -> None:
+        """Record which nodes entered and left the observation.
+
+        Reads the diff rather than re-comparing the snapshots, so the events
+        and :attr:`latest_diff` can never disagree about what changed.
+
+        Status changes are carried by the diff but deliberately not logged
+        here: what a change of declared status *means* is a judgement, and
+        this layer makes none. A future failure detector reads them from the
+        diff.
+        """
+        snapshot = diff.current_snapshot
+        for node_id in diff.added_nodes:
+            self._report_appearance(node_id, snapshot, first=diff.is_first_observation)
+        for node_id in diff.removed_nodes:
+            self._report_disappearance(node_id, snapshot, diff.previous_snapshot)
 
     def _report_appearance(
         self, node_id: NodeID, snapshot: MembershipSnapshot, *, first: bool
