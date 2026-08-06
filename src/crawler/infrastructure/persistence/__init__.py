@@ -13,6 +13,11 @@ from crawler.infrastructure.persistence.bloom_filter import MAX_BIT_ARRAY_SIZE, 
 from crawler.infrastructure.persistence.bloom_repository import RedisBloomRepository
 from crawler.infrastructure.persistence.connection import RedisConnectionProvider
 from crawler.infrastructure.persistence.errors import is_transient, translate
+from crawler.infrastructure.persistence.frontier_store import (
+    FRONTIER_SCHEMA_VERSION,
+    RecoveryResult,
+    SqliteFrontierStore,
+)
 from crawler.infrastructure.persistence.heartbeat_repository import RedisHeartbeatRepository
 from crawler.infrastructure.persistence.keys import (
     DOMAIN_RATE_PREFIX,
@@ -36,18 +41,21 @@ from crawler.infrastructure.persistence.serialization import (
 
 __all__ = [
     "DOMAIN_RATE_PREFIX",
+    "FRONTIER_SCHEMA_VERSION",
     "HEARTBEAT_PREFIX",
     "HEARTBEAT_SCAN_PATTERN",
     "MAX_BIT_ARRAY_SIZE",
     "RING_NODES_KEY",
     "SCHEMA_VERSION",
     "BloomFilter",
+    "RecoveryResult",
     "RedisBloomRepository",
     "RedisConnectionProvider",
     "RedisHeartbeatRepository",
     "RedisOwnershipRepository",
     "RedisRateRepository",
     "RetryPolicy",
+    "SqliteFrontierStore",
     "decode_heartbeat",
     "decode_rate_state",
     "domain_rate_key",

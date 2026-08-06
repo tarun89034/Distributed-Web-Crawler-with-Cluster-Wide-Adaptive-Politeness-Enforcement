@@ -3,17 +3,42 @@
 A horizontally scalable web crawler coordinated through Redis, consistent
 hashing, and per-domain rate limiting.
 
-**Status: Milestone 10 — cluster observation.** A discovered URL is
+**Status: Milestone 18 — retrying failed fetches.** A discovered URL is
 normalised, checked against a cluster-wide seen-URL filter, routed to its
 owning node (and delivered there if that node is not this one), queued in a
-bounded local frontier, ordered by priority with deterministic ageing, gated
-by a per-domain token bucket, fetched over HTTP, and parsed into more
-discovered URLs — a loop that terminates, because repeats are recognised once
-for the whole cluster. Nodes now also **publish heartbeats and observe each
-other**, so the cluster has a factual record of who is present. It does not
-yet decide that anyone has *failed*: that is failure detection, and it is
-deliberately the next milestone. See
-[docs/Architecture.md](docs/Architecture.md) for the design.
+bounded local frontier, ordered by priority with deterministic ageing, gated by
+a per-domain token bucket, checked against the host's `robots.txt`, fetched
+over HTTP, and parsed into more discovered URLs — a loop that terminates,
+because repeats are recognised once for the whole cluster. Nodes publish
+heartbeats, observe each other, and act on what they see: a node that goes
+quiet is suspected, then concluded unavailable, and the ring is rebuilt without
+it so its domains move to the nodes that remain. Each domain finds its own
+crawl rate by AIMD, and the scheduler is unaware any of it is happening.
+
+This milestone made a transient failure **survivable**. A fetch that fails for
+a reason that might pass — a reset connection, a timeout, a `503` — is
+attempted again, up to a budget, after a backoff that grows and is jittered.
+The decision lives entirely behind a `RetryPolicy` port; the attempt count
+rides on the queue entry, so it is journalled with the entry and survives a
+restart; and the wait is registered with the politeness controller, which
+already knew how to hold a domain back and now has a fourth reason to.
+
+The milestone before it gave the domain events somewhere to **go**. A new
+`EventPublisher` port carries them to a dispatcher in infrastructure — inline
+or over a bounded queue — and three subscribers observe the stream: a counter,
+a uniform log stream, and a flight recorder.
+
+Before that came **web standards**: `robots.txt` is retrieved, parsed, cached,
+and obeyed, and `Crawl-delay` became a third brake in the politeness gate.
+Before that, a **durable frontier**: with `CRAWLER_FRONTIER_DURABLE=true` every
+change is journalled to SQLite and a restart replays it in arrival order.
+Before that, the **crawl loop** itself, and before that the node's
+**operational surface** — startup validation, `/health`, `/ready`, `/metrics`,
+orderly shutdown, a chaos suite, and a documentation set:
+[Overview](docs/Overview.md), [Deployment](docs/Deployment.md),
+[Operations](docs/Operations.md), [Runbooks](docs/Runbooks.md),
+[Failure recovery](docs/FailureRecovery.md), and
+[Benchmarks](docs/Benchmarks.md).
 
 ## The pipeline
 
@@ -205,8 +230,9 @@ silently destroy a distinct piece of forwarded work.
 No `aiohttp` exception and no HTTP status escapes `infrastructure/network` —
 the same rule the Redis and fetching layers follow. Retrying is decided by
 exception type (`ForwardingUnavailableError`) rather than a status predicate a
-caller could forget to consult, and the backoff is the existing `RetryPolicy`,
-imported rather than restated.
+caller could forget to consult, and the backoff is the existing Redis-command
+`RetryPolicy`, imported rather than restated. (Distinct from the fetch
+`RetryPolicy` port added later — same name, unrelated jobs.)
 
 The parser answers the encoding question the fetcher deliberately left open
 — `Content-Type` charset, then `<meta charset>`, then a BOM, then UTF-8 —
@@ -217,7 +243,41 @@ two ways cannot produce two identities and get crawled twice.
 
 It records `<link rel="canonical">` and `<meta name="robots">` without
 obeying either: acting on them is a crawl decision needing context the parser
-does not have.
+does not have. `CrawlerService`, one layer up, is where `nofollow` withholds
+a page's links; `noindex` is recorded and acted on nowhere, because this
+crawler maintains no index to exclude a page from.
+
+`robots.txt` is retrieved once per origin per hour, held in a bounded
+per-node cache, and consulted between dispatch and fetch — the one point
+every URL passes through, on the node that owns the domain, and outside the
+scheduler's inspect-to-consume window. A `Crawl-delay` becomes a third brake
+in the politeness gate beside `Retry-After` and the token bucket, and a
+domain waits for whichever is longest. A `404` restricts nothing; a `5xx` or
+an unreachable host withholds the whole host until the entry expires.
+Enforcement is on by default.
+
+Forty-one domain events are defined and **twenty-six are published** through
+one port by nine services, carried to subscribers by a dispatcher in
+infrastructure — inline by default, or over a bounded queue drained by a
+background task. The rest are constructed inside adapters and reach a log
+record only, because publishing is an application-layer act. Three subscribers
+ship built in: one counts events by type, one emits a uniform machine-readable
+stream, one is a flight recorder holding the last 256 events for reading
+backwards from a fault. A subscriber's exception is counted, logged, and
+contained; the publish port is synchronous so that no publish site can open a
+suspension point where there must not be one. Events describe what happened,
+and nothing about what happens next depends on who heard.
+
+A fetch that fails transiently is **tried again**. A `RetryPolicy` port decides
+whether, when, and why; the crawl orchestrator asks and obeys, and computes no
+part of the answer. The attempt count rides on the queue entry, so it is
+journalled with the entry and survives a restart rather than resetting to
+zero. The wait is registered with the politeness controller as a fourth reason
+a domain is held back, beside `Retry-After`, `Crawl-delay`, and the token
+bucket — a domain still waits for the longest of them. Connection failures and
+the statuses that mean *not now* — `408`, `425`, `429`, `500`, `502`, `503`,
+`504` — are retried; a `404`, a redirect loop, an oversized body, and a parse
+failure are not, because asking again produces the same answer.
 
 The fetcher takes a `FetchContext` — the work item plus this attempt's
 `request_id`, `attempt_number`, and timings — rather than a bare queue entry.
@@ -318,15 +378,140 @@ node is replicated across 128 virtual nodes to keep those arcs even
 
 ```sh
 uv sync                          # create .venv and install dev tooling
-uv run crawler check-config      # validate configuration from the environment
+uv run crawler validate          # effective configuration + every startup check
 uv run pytest                    # run the test suite
 ```
+
+## Running a node
+
+```sh
+uv run crawler validate          # is this node fit to start?      exit 1 if not
+uv run crawler serve             # run until SIGTERM, then stop in order
+uv run crawler crawl --seed URL  # the same, starting from a URL you name
+uv run crawler status            # health, readiness, and metrics, once
+uv run crawler ring              # this node's view of the keyspace
+uv run crawler check-config      # does the configuration load?
+```
+
+A running node serves `/health`, `/ready`, and `/metrics` on port 9100.
+`/metrics` is Prometheus text by default, JSON with `?format=json`.
+
+`crawl` is `serve` with seeds appended and deliberately nothing more — one
+startup path, so the command used in an incident is the one that has been
+exercised. Seeds may equally come from `CRAWLER_SEED_URLS`, and both end up
+in the same place by the same route.
+
+## The crawl loop
+
+`CrawlerService.crawl_once()` is one iteration: take the next URL the
+scheduler releases, fetch it, tell the rate controller what the response
+implies, parse it, ask deduplication which of the discovered links are new,
+and route each of those to its owner. It returns a `CrawlOutcome` — a record,
+not a status code, because an iteration ends in six distinguishable ways and a
+caller that has to infer which from a bare boolean re-derives it from whatever
+fields happen to be set.
+
+It does not loop, sleep, or hold a timer. `CrawlLoop`, in infrastructure,
+owns all three — the same split `HeartbeatPublisher` and `HeartbeatScheduler`
+make, and for the same reason: business logic that sleeps can only be tested
+by waiting, and none of the 73 tests covering this milestone waits for
+anything.
+
+Concurrency is the size of the worker pool and nothing else. There is no
+semaphore alongside it, because it would guard exactly the invariant the pool
+size already guarantees, and two mechanisms enforcing one limit is how they
+come to disagree.
+
+**A failure in one stage never reaches another:**
+
+| What fails | What happens |
+|---|---|
+| Fetch | Rate controller told, outcome returned, loop continues. The URL is **not** requeued — retry is a policy with a budget, and an unbounded one turns a single unreachable host into a loop that never advances |
+| Parse | Outcome returned; the rate controller is **not** told. The server served the request perfectly well, and reporting a decoding bug as congestion would throttle a healthy site for the crawler's own fault |
+| Deduplication | The page still counts as crawled; only its links are lost. A store blip must not look like a site that stopped responding |
+| One link | Contained per link, not per page. A full frontier, an unroutable domain, or a peer with no address costs that one link and not the other forty-nine |
+
+Seeds are **recorded** in the seen-URL filter and **not filtered by** it. Not
+filtered, because a seed is an operator instruction and dropping one because
+an earlier run recorded it would make a restarted crawl silently do nothing.
+Recorded, because the seed is a page like any other and the site links back to
+it — leaving it unrecorded makes it the one URL nothing recognises, so the
+first page linking home queues it a second time.
+
+The depth limit is applied **before** deduplication. Recording a URL as seen
+and then discarding it for depth would bar it permanently, so the same page
+found later by a shorter path — the normal case, since the web is not a tree —
+would come back "already seen" and never be crawled.
+
+## A frontier that survives
+
+Set `CRAWLER_FRONTIER_DURABLE=true` and queued work outlives the process.
+
+The design is one line: **ordering lives in memory, durability lives on disk,
+and neither reimplements the other.** `DurableFrontier` implements the same
+port `LocalFrontier` does, holds a `LocalFrontier` for every ordering decision
+— priority, ageing, FIFO tie-breaking, capacity — and separately journals each
+mutation to SQLite. A priority queue implemented in SQL was rejected outright:
+it would put the ageing formula in two places, one in Python and one in an
+`ORDER BY`, and the first change to either would make a restarted crawler
+dispatch in a different order than a running one.
+
+**Reads cost nothing.** `peek`, `peek_candidates`, `size`, and `snapshot`
+never touch the journal — measured at 87.9 µs against 89.8 µs for a 32-wide
+dispatch window over 10,000 queued URLs, a 2% difference that is noise. Only
+the three operations that change what is queued write anything.
+
+**Writes go to disk first, then to memory**, and compensate if memory refuses.
+That direction is chosen deliberately: a journal briefly ahead of memory can at
+worst restore a URL that was never queued, costing one fetch, while a journal
+briefly behind loses one that was — and deduplication guarantees nothing will
+ever reintroduce it. One failure is invisible; the other is permanent.
+
+**A dispatched URL is not simply deleted.** `take` moves it from `pending` to
+`in_flight` in one transaction, so no crash can see it in both or neither. On
+restart everything in `in_flight` returns to `pending`, because a process that
+has just started owns nothing that was in flight. Nothing acknowledges
+completion — the crawl loop has no such call, and adding one would be
+orchestration leaking into storage — so the table is bounded to the most
+recent `CRAWLER_FRONTIER_IN_FLIGHT_RETENTION` rows instead. A crash therefore
+restores every genuinely in-flight URL plus some already-crawled ones, which
+are fetched again. That is at-least-once, and for a crawler it is the right
+trade.
+
+| Level | Survives | Cost per enqueue |
+|---|---|---|
+| `CRAWLER_FRONTIER_DURABLE=false` (default) | nothing | 1.6 µs |
+| `synchronous=normal` (default when durable) | process kill, OS crash | 86 µs |
+| `synchronous=full` | power loss | 479 µs |
+
+Durability is off by default because 86 µs against 1.6 µs is invisible beside a
+network fetch and very visible in a test suite. Recovery runs at ~10 µs per
+URL — a 100,000-URL frontier is back in under a second — and the journal costs
+about 240 bytes per queued URL.
+
+## Documentation
+
+| | |
+|---|---|
+| [Overview](docs/Overview.md) | What there is, and how it fits together |
+| [Deployment](docs/Deployment.md) | Getting a cluster running |
+| [Operations](docs/Operations.md) | Metrics, alerts, and routine work |
+| [Runbooks](docs/Runbooks.md) | One page per fault |
+| [Failure recovery](docs/FailureRecovery.md) | What happens when a node dies |
+| [Benchmarks](docs/Benchmarks.md) | What is measured, and how to read it |
+| [Architecture](docs/Architecture.md) | Why it is built this way |
 
 Run every quality gate at once:
 
 ```sh
 ./scripts/check.sh               # POSIX
 ./scripts/check.ps1              # Windows
+```
+
+Run every benchmark and write one consolidated report:
+
+```sh
+uv run python scripts/run_benchmarks.py
 ```
 
 Benchmark the hash ring (10k domains across 3/6/12 nodes):
@@ -390,6 +575,72 @@ flat in cluster size — one write per node however many peers exist. Observing
 is linear: a full observation takes 0.10 ms at 100 nodes and 0.90 ms at
 1,000, so a 1,000-node cluster observed every ten seconds spends under a
 tenth of a percent of one core on knowing who is there.
+
+Benchmark the crawl loop (orchestration cost, with the network taken out):
+
+```sh
+uv run python scripts/benchmark_crawl_loop.py
+```
+
+What this measures is the overhead the loop adds on top of work already
+benchmarked elsewhere, so the fetcher and parser are instant and every number
+is orchestration. One full iteration over a 10-link page costs **240 µs**, and
+a whole site crawled from a seed to an empty frontier runs at **~1,280 pages/s
+and ~12,800 links/s**, flat from 200 pages to 2,000 — the per-page cost does
+not grow as the crawl does. Per-link cost is 24 µs at 10 links and 17 µs at
+50; at 200 links a page it rises to 48 µs, where the frontier's ordering
+starts to dominate. Running the same crawl through the real loop at 1, 4, and
+16 workers costs 1,230, 1,096, and 1,210 pages/s respectively: with no I/O to
+overlap, extra workers cannot help, and the point is that they do not hurt.
+
+Benchmark what durability costs the frontier:
+
+```sh
+uv run python scripts/benchmark_durable_frontier.py
+```
+
+Enqueue goes from 1.6 µs to 86 µs journalled at `synchronous=normal` and
+479 µs at `full`; dequeue costs 166 µs, since a dispatch is three statements
+where an enqueue is one. The read path is untouched — 87.9 µs against 89.8 µs
+for a 32-candidate window over 10,000 queued URLs — which is the number that
+says durability stayed off the dispatch path. Recovery runs at ~10 µs per URL
+(1,000 URLs in 10 ms, 100,000 in 0.96 s) and the journal costs ~240 bytes per
+queued URL.
+
+Against a real crawl those figures are small: a page yielding ten links pays
+about 1 ms of journalling beside a fetch measured in tens of milliseconds.
+Against an instant fetcher they are not, which is why durability is opt-in.
+
+Benchmark failure detection and ownership recovery (100 and 1,000 nodes):
+
+```sh
+uv run python scripts/benchmark_recovery.py
+```
+
+No store: recovery deliberately takes no round trip. A full observe → detect
+→ rebuild cycle costs 0.54 ms at 100 nodes and 5.15 ms at 1,000 in the steady
+state, which is what a healthy cluster pays on every observation forever. The
+cycle that actually evicts a node costs 4.6 ms and 109 ms respectively,
+once per failure. Removing one node moves 0.91% of domains at 100 nodes and
+0.10% at 1,000 — against an ideal `1/N` of 1.00% and 0.10% — and moves them
+only onto surviving nodes.
+
+Benchmark adaptive rate control against simulated sites of known capacity:
+
+```sh
+uv run python scripts/benchmark_adaptive_rate.py
+```
+
+The interesting numbers here are not microseconds. Against a site that serves
+0.5 rps, an adaptive crawler gets 94% of its requests served while a
+fixed-rate crawler at the default 1.0 rps gets **none** — every request is
+refused. Against a 6 rps site, adaptation sustains 4.8 rps where the fixed
+crawler manages 1.0. Refusals fall 93–98% compared with a fixed rate, and
+mean latency falls 87–91%, because an overloaded server is a slow one.
+Convergence takes 2 responses coming down from four times a site's capacity
+and 85 climbing up from a tenth of it — the asymmetry doing what it is for.
+The control loop itself costs 0.46 µs per observation and 0.12 µs per rate
+lookup on the hot path.
 
 Measured on one million URLs sized for one million at 1%: fingerprint 1.05 µs,
 bit placement 1.45 µs, insert 7.6 µs (~131,000/s), lookup 4.0 µs
@@ -488,12 +739,19 @@ development. Key variables:
 | Variable | Default | Meaning |
 |---|---|---|
 | `CRAWLER_NODE_ID` | `node-local` | This node's cluster identity |
+| `CRAWLER_SEED_URLS` | *(empty)* | Comma-separated URLs the crawl starts from. Safe to set identically on every node: each seed is routed to its owner, so the cluster crawls it once. Empty means a node that crawls only what peers forward to it |
+| `CRAWLER_MAX_CONCURRENT_FETCHES` | `32` | Crawl workers, and therefore the most iterations in flight at once |
 | `CRAWLER_MAX_DEPTH` | `6` | Maximum crawl depth from seeds |
 | `CRAWLER_REDIS_HOST` / `CRAWLER_REDIS_PORT` | `localhost` / `6379` | Coordination backend |
 | `CRAWLER_HEARTBEAT_INTERVAL_SECONDS` | `5.0` | Heartbeat emission period |
-| `CRAWLER_HEARTBEAT_LIVENESS_TIMEOUT_SECONDS` | `15.0` | Silence before a node is declared dead |
+| `CRAWLER_HEARTBEAT_LIVENESS_TIMEOUT_SECONDS` | `15.0` | Wall-clock floor on eviction: a node must be silent this long *and* missing from enough observations before it leaves the ring. Keeps the cluster's patience expressed in seconds rather than in however often it happens to look |
 | `CRAWLER_HEARTBEAT_TTL_SECONDS` | `30.0` | Expiry on each stored heartbeat; must exceed the interval, or a live node's entry lapses between beats |
 | `CRAWLER_HEARTBEAT_MONITOR_INTERVAL_SECONDS` | `10.0` | How often the cluster is observed. Separate from the publish interval: publishing is one write, observing scans every heartbeat |
+| `CRAWLER_FAILURE_DETECTION_ENABLED` | `true` | Whether verdicts are acted on. Off still observes and still records conclusions — it just never changes the ring |
+| `CRAWLER_FAILURE_HEARTBEAT_TIMEOUT_SECONDS` | `30.0` | How stale a heartbeat may be and still count as present. Catches what the TTL cannot: a key that has not expired but whose contents are old |
+| `CRAWLER_FAILURE_SUSPECT_THRESHOLD` | `2` | Consecutive observations a node must be absent from before it is suspected |
+| `CRAWLER_FAILURE_UNAVAILABLE_THRESHOLD` | `4` | Consecutive observations before it leaves the ring. Must exceed the suspect threshold, so a node can never be evicted without first being suspected |
+| `CRAWLER_FAILURE_KEEP_SUSPECTED_IN_RING` | `true` | Whether suspected nodes keep their domains. Keeping them costs a bounded delay on a real failure; dropping them churns the ring on every transient blip |
 | `CRAWLER_REDIS_MAX_CONNECTIONS` | `32` | Connection-pool ceiling |
 | `CRAWLER_REDIS_MAX_RETRY_ATTEMPTS` | `3` | Attempts per transient failure |
 | `CRAWLER_REDIS_RETRY_BASE_DELAY_SECONDS` | `0.05` | First backoff delay; doubles per retry |
@@ -504,9 +762,20 @@ development. Key variables:
 | `CRAWLER_HASH_RING_VIRTUAL_NODES` | `128` | Ring positions per physical node |
 | `CRAWLER_FRONTIER_MAX_SIZE` | `100000` | Local frontier capacity; raises `FrontierFullError` when full |
 | `CRAWLER_FRONTIER_AGING_INTERVAL` | `100` | Dispatches before a waiting URL is promoted one priority level |
-| `CRAWLER_RATE_DEFAULT_RPS` | `1.0` | Default per-domain request rate (token refill) |
-| `CRAWLER_RATE_BURST_CAPACITY` | `5` | Per-domain burst allowance (bucket capacity) |
+| `CRAWLER_FRONTIER_DURABLE` | `false` | Whether queued work survives the process. Off keeps the frontier purely in memory; on journals it and recovers at startup. Ordering and capacity are identical either way |
+| `CRAWLER_FRONTIER_PATH` | `crawler-frontier.db` | Where the journal is kept. **Per node, never shared** — two nodes on one file would each recover the other's URLs and crawl domains they do not own |
+| `CRAWLER_FRONTIER_SYNCHRONOUS` | `normal` | What a crash may cost. `normal` survives process kill and OS crash; `full` survives power loss and fsyncs every commit |
+| `CRAWLER_FRONTIER_IN_FLIGHT_RETENTION` | `256` | Dispatched URLs the journal remembers, and so the bound on what a crash restores. Keep it well above `CRAWLER_MAX_CONCURRENT_FETCHES`; `crawler validate` warns when it is not |
+| `CRAWLER_RATE_DEFAULT_RPS` | `1.0` | Rate a newly seen domain starts at. With adaptation on it is a starting point, not a bound; it must lie within the min/max range |
+| `CRAWLER_RATE_BURST_CAPACITY` | `5` | Per-domain burst allowance (bucket capacity). Not adapted — capacity is a property of enforcement, not of what a site tolerates |
 | `CRAWLER_RATE_DISPATCH_LOOKAHEAD` | `32` | Candidates inspected per dispatch, for skipping blocked domains |
+| `CRAWLER_RATE_ADAPTIVE` | `true` | Whether each domain's rate adapts to what it is observed to tolerate. Off reverts to one fixed rate for every site |
+| `CRAWLER_RATE_MIN_RPS` | `0.1` | Floor no domain is taken below. Without it a site that refuses everything would be throttled out of the crawl silently |
+| `CRAWLER_RATE_MAX_RPS` | `5.0` | Ceiling no domain is taken above. A site that happens to be fast has not consented to be crawled arbitrarily hard |
+| `CRAWLER_RATE_INCREASE_STEP` | `0.1` | Requests per second added by one additive increase |
+| `CRAWLER_RATE_DECREASE_MULTIPLIER` | `0.5` | Factor applied on congestion, in `(0, 1)`. The gap between this and the step is what makes AIMD safe |
+| `CRAWLER_RATE_SUCCESSES_BEFORE_INCREASE` | `5` | Consecutive prompt successes required before a rate rises. One would oscillate |
+| `CRAWLER_RATE_LATENCY_THRESHOLD_SECONDS` | `2.0` | Response time above which a success stops counting towards an increase. Never causes a decrease |
 | `CRAWLER_USER_AGENT` | `DistributedCrawler/1.0` | Identifies the crawler to every site |
 | `CRAWLER_HTTP_CONNECT_TIMEOUT_SECONDS` | `10.0` | Budget for establishing a connection |
 | `CRAWLER_HTTP_READ_TIMEOUT_SECONDS` | `30.0` | Budget for any single socket read |
@@ -524,6 +793,25 @@ development. Key variables:
 | `CRAWLER_FORWARDING_SEEN_CAPACITY` | `10000` | Envelope ids retained for duplicate suppression |
 | `CRAWLER_FORWARDING_MAX_RETRY_ATTEMPTS` | `3` | Attempts per transient forwarding failure |
 | `CRAWLER_FORWARDING_RETRY_BASE_DELAY_SECONDS` / `..._MAX_...` | `0.05` / `1.0` | Backoff, doubling and capped, with full jitter |
+| `CRAWLER_ROBOTS_ENABLED` | `true` | Whether `robots.txt` is obeyed. The one switch here whose default is the strict position |
+| `CRAWLER_ROBOTS_TTL_SECONDS` | `3600.0` | How long retrieved rules are used — and how long a `5xx` withholds a host |
+| `CRAWLER_ROBOTS_CACHE_SIZE` | `4096` | Origins whose rules are held at once, least-recently-used evicted past that |
+| `CRAWLER_ROBOTS_MAX_BYTES` | `524288` | How much of a `robots.txt` is read. RFC 9309 sets the floor at 500 KiB |
+| `CRAWLER_ROBOTS_ON_UNREACHABLE` | `deny` | What a `5xx` or an unanswered request means. `deny` is RFC 9309's guidance and the only choice that fails safe |
+| `CRAWLER_EVENTS_ENABLED` | `true` | Whether domain events are dispatched to subscribers. Off leaves them as log records |
+| `CRAWLER_EVENTS_ASYNC` | `false` | Whether delivery is deferred to a background task instead of happening inside `publish` |
+| `CRAWLER_EVENTS_QUEUE_CAPACITY` | `4096` | Events held before the queue drops the newest. Ignored when inline |
+| `CRAWLER_EVENTS_METRICS` / `..._LOGGING` / `..._DIAGNOSTICS` | `true` | The three built-in subscribers: counters, the uniform stream, the flight recorder |
+| `CRAWLER_RETRY_ENABLED` | `true` | Whether a transiently failed fetch is attempted again. Off is exactly the pre-M18 behaviour, `503`s included |
+| `CRAWLER_RETRY_MAX_ATTEMPTS` | `3` | Total attempts per URL, the first included. This is the bound: a dead host costs this many requests and no more |
+| `CRAWLER_RETRY_BASE_DELAY_SECONDS` | `1.0` | Backoff before the first retry |
+| `CRAWLER_RETRY_MULTIPLIER` | `2.0` | Factor the backoff grows by per attempt. `1.0` is a constant delay, which is a legitimate choice |
+| `CRAWLER_RETRY_MAX_DELAY_SECONDS` | `60.0` | Ceiling on the backoff, before jitter |
+| `CRAWLER_RETRY_JITTER` | `true` | Whether the backoff is spread across the upper half of its value, so two nodes do not return to a host in lockstep |
+| `CRAWLER_RETRY_STATUS_CODES` | `408,425,429,500,502,503,504` | Statuses treated as transient. Everything else is an answer about the resource |
+| `CRAWLER_OBSERVABILITY_ENABLED` | `true` | Whether `/health`, `/ready`, and `/metrics` are served |
+| `CRAWLER_OBSERVABILITY_LISTEN_HOST` | `127.0.0.1` | Interface for the probe endpoint. Containers generally need `0.0.0.0` |
+| `CRAWLER_OBSERVABILITY_LISTEN_PORT` | `9100` | Port for the probe endpoint, separate from forwarding so exposure is one decision per audience |
 | `CRAWLER_LOG_LEVEL` / `CRAWLER_LOG_FORMAT` | `INFO` / `json` | Structured logging |
 
 The full set, with validation rules, lives in
@@ -535,7 +823,10 @@ The full set, with validation rules, lives in
 src/crawler/
   core/            pure domain: config, models, value objects, events,
                    exceptions, ports (Protocols), logging factory
-  application/     services + use cases (constructor-injected skeletons)
+  application/     services orchestrating the domain through ports —
+                   CrawlerService (one crawl iteration), routing,
+                   deduplication, forwarding, ownership, scheduling,
+                   heartbeats, membership, failure detection, recovery
   infrastructure/  adapters for the ports
     hashing/       consistent hash ring, hash functions, ownership resolver,
                    URL fingerprinting for deduplication
@@ -544,8 +835,11 @@ src/crawler/
                    connection pool, retry, JSON serialization
     scheduling/    LocalFrontier (bounded priority queue with ageing),
                    TokenBucket, PolitenessController — per-domain gating,
+                   AdaptiveRatePolicy + RateController (AIMD),
+                   RateFeedbackProcessor — responses to rate observations,
                    HeartbeatScheduler — periodic execution with injected
-                   clock and sleep
+                   clock and sleep, CrawlLoop — the worker pool that runs
+                   the crawl
     http/          AiohttpFetcher + HttpSessionProvider (async fetching
                    with a pooled session), BeautifulSoupParser + encoding
                    detection (bytes → discovered URLs)

@@ -4,8 +4,8 @@ import time
 
 from crawler.core.clock import Clock, system_clock
 from crawler.core.domain import NodeStatus
-from crawler.core.events import HeartbeatPublished
-from crawler.core.interfaces import HeartbeatRepository
+from crawler.core.events import DomainEvent, HeartbeatPublished
+from crawler.core.interfaces import EventPublisher, HeartbeatRepository
 from crawler.core.logging import get_logger
 from crawler.core.models import UNKNOWN_VERSION, Heartbeat
 from crawler.core.value_objects import NodeID
@@ -42,6 +42,7 @@ class HeartbeatPublisher:
         version: str = UNKNOWN_VERSION,
         status: NodeStatus = NodeStatus.ACTIVE,
         clock: Clock | None = None,
+        events: EventPublisher | None = None,
     ) -> None:
         """Initialise the publisher.
 
@@ -60,6 +61,8 @@ class HeartbeatPublisher:
                 quiet publishes nothing at all.
             clock: Source of the ``sent_at`` stamp; injectable so tests
                 assert exact timestamps.
+            events: Where this service's events are published, or ``None``
+                to leave them as log records only.
         """
         self._repository = repository
         self._node_id = node_id
@@ -67,6 +70,12 @@ class HeartbeatPublisher:
         self._status = status
         self._clock = clock if clock is not None else system_clock
         self._sequence = 0
+        self._events = events
+
+    def _publish(self, event: DomainEvent) -> None:
+        """Publish ``event``, if anything is listening."""
+        if self._events is not None:
+            self._events.publish(event)
 
     @property
     def node_id(self) -> NodeID:
@@ -111,6 +120,7 @@ class HeartbeatPublisher:
             version=heartbeat.version,
             latency_seconds=elapsed,
         )
+        self._publish(event)
         _logger.debug(
             "heartbeat published",
             extra={

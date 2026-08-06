@@ -16,10 +16,20 @@ from crawler.core.interfaces.coordination import (
 )
 from crawler.core.interfaces.crawling import Fetcher, Parser
 from crawler.core.interfaces.dispatch_gate import DispatchGate
+from crawler.core.interfaces.eventing import (
+    EventDispatcher,
+    EventPublisher,
+    EventSubscriber,
+)
 from crawler.core.interfaces.fingerprinting import URLFingerprinter
 from crawler.core.interfaces.forwarding import EnvelopeRegistry, ForwardingTransport
 from crawler.core.interfaces.frontier import Frontier
-from crawler.core.interfaces.rate_policy import RatePolicy
+from crawler.core.interfaces.rate_policy import (
+    CrawlDelaySink,
+    RateFeedbackReporter,
+    RateFeedbackSink,
+    RatePolicy,
+)
 from crawler.core.interfaces.repositories import (
     BloomRepository,
     FrontierRepository,
@@ -28,12 +38,18 @@ from crawler.core.interfaces.repositories import (
     RateRepository,
     RingMembershipRepository,
 )
+from crawler.core.interfaces.retry import RetryBackoffSink, RetryPolicy
+from crawler.core.interfaces.robots import RobotsPolicy
 
 __all__ = [
     "BloomRepository",
     "ConfigurationProvider",
+    "CrawlDelaySink",
     "DispatchGate",
     "EnvelopeRegistry",
+    "EventDispatcher",
+    "EventPublisher",
+    "EventSubscriber",
     "Fetcher",
     "ForwardingTransport",
     "Frontier",
@@ -43,9 +59,14 @@ __all__ = [
     "OwnershipRepository",
     "OwnershipResolver",
     "Parser",
+    "RateFeedbackReporter",
+    "RateFeedbackSink",
     "RatePolicy",
     "RateRepository",
+    "RetryBackoffSink",
+    "RetryPolicy",
     "RingMembershipRepository",
+    "RobotsPolicy",
     "Scheduler",
     "StatusReporter",
     "URLFingerprinter",

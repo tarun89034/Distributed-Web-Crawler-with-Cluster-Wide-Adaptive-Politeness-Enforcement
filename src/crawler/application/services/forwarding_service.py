@@ -1,9 +1,9 @@
 """The :class:`ForwardingService`."""
 
 from crawler.application.services.scheduler_service import SchedulerService
-from crawler.core.events import EnvelopeReceived, EnvelopeRejected, EnvelopeSent
+from crawler.core.events import DomainEvent, EnvelopeReceived, EnvelopeRejected, EnvelopeSent
 from crawler.core.exceptions import EnvelopeRejectedError
-from crawler.core.interfaces import EnvelopeRegistry, ForwardingTransport
+from crawler.core.interfaces import EnvelopeRegistry, EventPublisher, ForwardingTransport
 from crawler.core.logging import get_logger
 from crawler.core.models import ForwardingEnvelope, ForwardingResult
 from crawler.core.value_objects import NodeID
@@ -42,6 +42,8 @@ class ForwardingService:
         registry: EnvelopeRegistry,
         scheduler: SchedulerService,
         local_node_id: NodeID,
+        *,
+        events: EventPublisher | None = None,
     ) -> None:
         """Initialise the service.
 
@@ -55,16 +57,56 @@ class ForwardingService:
                 the frontier can be filled.
             local_node_id: Identity of this node, compared against an
                 arriving envelope's destination.
+            events: Where this service's events are published, or ``None``
+                to leave them as log records only.
         """
         self._transport = transport
         self._registry = registry
         self._scheduler = scheduler
         self._local_node_id = local_node_id
+        # Monotonic counters, read by the metrics endpoint and by nothing
+        # else. They influence no decision here — a counter that changed
+        # behaviour would make observing the crawler part of running it.
+        self._sent = 0
+        self._sent_duplicates = 0
+        self._accepted = 0
+        self._accepted_duplicates = 0
+        self._events = events
+
+    def _publish(self, event: DomainEvent) -> None:
+        """Publish ``event``, if anything is listening."""
+        if self._events is not None:
+            self._events.publish(event)
 
     @property
     def local_node_id(self) -> NodeID:
         """Identity of the node this service runs on."""
         return self._local_node_id
+
+    @property
+    def sent_count(self) -> int:
+        """Envelopes this node has successfully handed to a peer."""
+        return self._sent
+
+    @property
+    def sent_duplicate_count(self) -> int:
+        """Of those, how many the peer reported it already held.
+
+        Worth watching beside :attr:`sent_count`: a duplicate means a retry
+        succeeded twice over, so a rising ratio is a transport losing
+        acknowledgements rather than a routing problem.
+        """
+        return self._sent_duplicates
+
+    @property
+    def accepted_count(self) -> int:
+        """Envelopes this node has admitted from peers."""
+        return self._accepted
+
+    @property
+    def accepted_duplicate_count(self) -> int:
+        """Of those, how many were redeliveries this node already held."""
+        return self._accepted_duplicates
 
     async def forward(self, envelope: ForwardingEnvelope) -> ForwardingResult:
         """Hand ``envelope`` to the node that owns its URL.
@@ -86,6 +128,9 @@ class ForwardingService:
                 the transport's attempt budget.
         """
         result = await self._transport.send(envelope)
+        self._sent += 1
+        if result.duplicate:
+            self._sent_duplicates += 1
         event = EnvelopeSent(
             envelope_id=envelope.envelope_id,
             destination_node=result.destination_node,
@@ -95,6 +140,7 @@ class ForwardingService:
             attempts=result.attempts,
             duplicate=result.duplicate,
         )
+        self._publish(event)
         _logger.info(
             "envelope sent",
             extra={
@@ -168,6 +214,9 @@ class ForwardingService:
                 self._registry.forget(envelope.envelope_id)
                 raise
 
+        self._accepted += 1
+        if not first_sighting:
+            self._accepted_duplicates += 1
         event = EnvelopeReceived(
             envelope_id=envelope.envelope_id,
             url=envelope.url,
@@ -175,6 +224,7 @@ class ForwardingService:
             duplicate=not first_sighting,
             source_node=source_node,
         )
+        self._publish(event)
         _logger.info(
             "envelope received",
             extra={
@@ -207,6 +257,7 @@ class ForwardingService:
             envelope_id=envelope.envelope_id,
             url=envelope.url,
         )
+        self._publish(event)
         _logger.warning(
             "envelope rejected",
             extra={

@@ -5,8 +5,8 @@ from datetime import UTC, datetime
 
 from crawler.application.services.scheduler_service import SchedulerService
 from crawler.core.domain import CrawlPriority
-from crawler.core.events import URLForwardPrepared
-from crawler.core.interfaces import OwnershipResolver
+from crawler.core.events import DomainEvent, URLForwardPrepared
+from crawler.core.interfaces import EventPublisher, OwnershipResolver
 from crawler.core.logging import get_logger
 from crawler.core.models import ForwardingEnvelope, QueueEntry
 from crawler.core.normalization import normalize_url
@@ -40,6 +40,7 @@ class RoutingService:
         local_node_id: NodeID,
         *,
         clock: Clock | None = None,
+        events: EventPublisher | None = None,
     ) -> None:
         """Initialise the router.
 
@@ -49,11 +50,19 @@ class RoutingService:
             local_node_id: Identity of this node, compared against the
                 resolved owner to decide local versus remote.
             clock: Source of discovery timestamps; injectable for tests.
+            events: Where this service's events are published, or ``None``
+                to leave them as log records only.
         """
         self._resolver = resolver
         self._scheduler = scheduler
         self._local_node_id = local_node_id
         self._clock = clock if clock is not None else _utc_now
+        self._events = events
+
+    def _publish(self, event: DomainEvent) -> None:
+        """Publish ``event``, if anything is listening."""
+        if self._events is not None:
+            self._events.publish(event)
 
     @property
     def local_node_id(self) -> NodeID:
@@ -118,6 +127,7 @@ class RoutingService:
             metadata=metadata if metadata is not None else {},
         )
         event = URLForwardPrepared(url=canonical, destination_node=owner, priority=priority)
+        self._publish(event)
         _logger.info(
             "url forward prepared",
             extra={

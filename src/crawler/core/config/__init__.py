@@ -9,9 +9,14 @@ place in the codebase that touches ``os.environ``.
 
 from crawler.core.config.loader import ConfigLoader
 from crawler.core.config.schema import (
+    DEFAULT_RETRY_STATUS_CODES,
+    ON_UNREACHABLE_ALLOW,
+    ON_UNREACHABLE_DENY,
     ApplicationConfig,
     BloomFilterConfig,
     CrawlerConfig,
+    EventingConfig,
+    FailureDetectionConfig,
     ForwardingConfig,
     FrontierConfig,
     HashRingConfig,
@@ -19,18 +24,26 @@ from crawler.core.config.schema import (
     HttpConfig,
     LogFormat,
     LoggingConfig,
+    ObservabilityConfig,
     RateLimiterConfig,
     RedisConfig,
+    RetryConfig,
+    RobotsConfig,
 )
 from crawler.core.config.source import ConfigSource, EnvironmentConfigSource, MappingConfigSource
 
 __all__ = [
+    "DEFAULT_RETRY_STATUS_CODES",
+    "ON_UNREACHABLE_ALLOW",
+    "ON_UNREACHABLE_DENY",
     "ApplicationConfig",
     "BloomFilterConfig",
     "ConfigLoader",
     "ConfigSource",
     "CrawlerConfig",
     "EnvironmentConfigSource",
+    "EventingConfig",
+    "FailureDetectionConfig",
     "ForwardingConfig",
     "FrontierConfig",
     "HashRingConfig",
@@ -39,6 +52,9 @@ __all__ = [
     "LogFormat",
     "LoggingConfig",
     "MappingConfigSource",
+    "ObservabilityConfig",
     "RateLimiterConfig",
     "RedisConfig",
+    "RetryConfig",
+    "RobotsConfig",
 ]

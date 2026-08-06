@@ -3,7 +3,13 @@
 from dataclasses import dataclass
 from datetime import datetime
 
-from crawler.core.domain import CrawlPriority, NodeStatus
+from crawler.core.domain import (
+    CrawlPriority,
+    FailureState,
+    NodeStatus,
+    RateOutcome,
+    RobotsStatus,
+)
 from crawler.core.events.base import DomainEvent
 from crawler.core.models import Heartbeat, MembershipSnapshot, NodeInfo, RateState
 from crawler.core.value_objects import URL, DomainName, EnvelopeID, NodeID, URLFingerprint
@@ -242,12 +248,14 @@ class NodeDisappeared(DomainEvent):
     slow, or the coordination store hiccuped and the read came back short.
     Only some of those are failures, and telling them apart needs a policy —
     how long an absence must last, how many observations must agree, what to
-    do about it — that deliberately does not exist yet.
+    do about it — that lives in :class:`~crawler.core.config.FailureDetectionConfig`
+    and the detector reading it, not here.
 
-    So nothing acts on this event. Ownership is not reassigned, work is not
-    redistributed, and the node is not marked ``DEAD``. It is a record that
-    the cluster's membership looked different this time, published so that
-    failure detection has something factual to build on when it arrives.
+    So nothing acts on *this* event. Ownership is not reassigned, work is not
+    redistributed, and the node is not concluded unavailable. It is a record
+    that the cluster's membership looked different this time. The verdict
+    built on top of a run of these is :class:`NodeSuspected`, and later
+    :class:`NodeUnavailable` — one absence is never enough for either.
 
     Attributes:
         node_id: The node missing from this observation.
@@ -357,3 +365,381 @@ class EnvelopeRetried(DomainEvent):
     max_attempts: int
     delay_seconds: float
     reason: str
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class NodeSuspected(DomainEvent):
+    """A node has been absent long enough to be worth reporting.
+
+    The first verdict in the chain, and deliberately the weakest one. Where
+    :class:`NodeDisappeared` records a single observation coming back short,
+    this records that *several consecutive* observations agreed — which is
+    the smallest amount of evidence worth naming, and still not enough to
+    take anything away from the node.
+
+    Suspicion is reversible and expected to reverse. A rolling deploy, a
+    garbage-collection pause, a slow store: all of these produce this event
+    on a cluster that is working correctly, which is why it logs at WARNING
+    rather than ERROR and why, by default, a suspected node keeps its
+    domains. Acting on suspicion alone would mean reassigning a node's work
+    every time it was restarted.
+
+    Attributes:
+        node_id: The node now suspected.
+        missed_observations: Consecutive observations it was absent from.
+        last_seen_at: When it last published, or ``None`` if this detector
+            has never observed it.
+        threshold: The configured number of absences that triggered this, so
+            the record explains itself without the reader having to look up
+            the deployment's configuration.
+        cluster_size: How many nodes the detector tracks.
+    """
+
+    node_id: NodeID
+    missed_observations: int
+    threshold: int
+    cluster_size: int
+    last_seen_at: datetime | None = None
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class NodeUnavailable(DomainEvent):
+    """A node has been absent long enough for the cluster to stop waiting.
+
+    The verdict that has consequences: an unavailable node leaves the ring,
+    and its domains move to the nodes that remain. It is reached only from
+    :class:`NodeSuspected` and only after a second, larger threshold, so
+    there is always an interval in which the cluster has noticed and not yet
+    acted — the interval a node being redeployed passes through untouched.
+
+    **Unavailable is not the same as dead.** The node may be running
+    perfectly and merely unreachable from here; a partition looks exactly
+    like a failure from one side of it. What the event claims is that this
+    observer cannot see the node and has stopped waiting, which is a
+    statement about the observer's view as much as about the node. Recovery
+    is therefore always possible and always expected to work — see
+    :class:`NodeRecovered`.
+
+    Attributes:
+        node_id: The node now concluded unavailable.
+        missed_observations: Consecutive observations it was absent from.
+        threshold: The configured number of absences that triggered this.
+        suspected_for_seconds: How long it sat suspected before this, which
+            is the number that says whether the thresholds are tuned sanely.
+        last_seen_at: When it last published, or ``None`` if never observed.
+        cluster_size: How many nodes the detector tracks.
+    """
+
+    node_id: NodeID
+    missed_observations: int
+    threshold: int
+    suspected_for_seconds: float
+    cluster_size: int
+    last_seen_at: datetime | None = None
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class NodeRecovered(DomainEvent):
+    """A node that was suspected or unavailable is publishing again.
+
+    Recovery needs no special mechanism: the node resumes heartbeating, the
+    next observation sees it, and the ring is rebuilt to include it again.
+    That is the whole protocol, and it is the same code path that admits a
+    node joining for the first time — which is why a returning node needs no
+    hand-off, no state transfer, and no agreement with anyone.
+
+    ``previous_state`` distinguishes the two cases worth telling apart. A
+    node recovering from ``SUSPECTED`` never lost its domains, so nothing
+    moves. One recovering from ``UNAVAILABLE`` was off the ring, so rejoining
+    moves roughly ``1/N`` of domains back onto it.
+
+    Attributes:
+        node_id: The node that came back.
+        previous_state: What it was concluded to be before this observation.
+        unavailable_for_seconds: How long it held that state.
+        cluster_size: How many nodes the detector tracks.
+    """
+
+    node_id: NodeID
+    previous_state: FailureState
+    unavailable_for_seconds: float
+    cluster_size: int
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class OwnershipRebuilt(DomainEvent):
+    """The hash ring was rebuilt from the currently participating nodes.
+
+    This is how ownership recovery happens, and the event is named for the
+    mechanism rather than the intent: nothing migrates a domain from one node
+    to another. Membership changes, every node recomputes the same ring from
+    it, and ownership follows as a consequence. There is no hand-off to get
+    wrong, no partially-migrated state, and no protocol between the old owner
+    and the new one.
+
+    ``domains_reassigned`` counts only the domains the caller asked about.
+    Ownership is a pure function over an unbounded keyspace, so the total
+    number of domains that changed hands is not a quantity that exists —
+    ``domains_examined`` is reported alongside it precisely so a zero can be
+    read correctly.
+
+    Attributes:
+        added_nodes: Nodes the rebuild put on the ring.
+        removed_nodes: Nodes the rebuild took off it.
+        cluster_size: Ring membership after the rebuild.
+        domains_examined: How many domains were checked for a change of owner.
+        domains_reassigned: How many of those changed owner.
+        duration_seconds: How long the rebuild took.
+    """
+
+    added_nodes: tuple[NodeID, ...]
+    removed_nodes: tuple[NodeID, ...]
+    cluster_size: int
+    domains_examined: int
+    domains_reassigned: int
+    duration_seconds: float
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class ClusterRecovered(DomainEvent):
+    """No tracked node is suspected or unavailable any more.
+
+    An edge, not a level: emitted on the observation that ends a degraded
+    period, and not on the thousands of healthy observations that follow it.
+    A cluster that has never degraded never produces this event, which is
+    what makes its presence in a log meaningful.
+
+    ``degraded_for_seconds`` is the number an incident review actually wants:
+    how long the cluster spent with at least one node suspected or
+    unavailable, measured from the observation that first found one.
+
+    Attributes:
+        cluster_size: How many nodes the detector tracks.
+        healthy_nodes: All of them, by definition — carried so the record is
+            readable on its own.
+        degraded_for_seconds: How long the cluster was not fully healthy.
+        observations_degraded: How many observations that spanned.
+    """
+
+    cluster_size: int
+    healthy_nodes: tuple[NodeID, ...]
+    degraded_for_seconds: float
+    observations_degraded: int
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class RateIncreased(DomainEvent):
+    """A domain's permitted rate rose after a run of good responses.
+
+    The additive half of AIMD, and the cautious half. It fires only after
+    ``successes_before_increase`` consecutive prompt successes, so a domain
+    that is merely intermittently healthy never reaches it — which is what
+    stops the rate hunting up and down around a site's real limit.
+
+    ``consecutive_successes`` is the run that earned the increase, reported
+    so a log line explains itself. It is reset by the increase: earning one
+    step does not bank credit towards the next.
+
+    Attributes:
+        domain: The site whose rate rose.
+        previous_rate: Requests per second before.
+        new_rate: Requests per second after.
+        step: How much was added. Smaller than the difference only when the
+            ceiling truncated the increase.
+        consecutive_successes: Successes that earned it.
+        at_maximum: Whether the domain is now held at the configured ceiling,
+            where further successes will change nothing.
+    """
+
+    domain: DomainName
+    previous_rate: float
+    new_rate: float
+    step: float
+    consecutive_successes: int
+    at_maximum: bool = False
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class RateDecreased(DomainEvent):
+    """A domain's permitted rate fell after evidence of congestion.
+
+    The multiplicative half, and the immediate one. Unlike an increase this
+    needs no run to justify it: one throttle, server error, or timeout is
+    acted on at once. The asymmetry is deliberate and is what makes the
+    scheme safe — being too fast harms the site being crawled, while being
+    too slow only costs the crawler time.
+
+    ``outcome`` names what was observed rather than what it means, so the
+    record stays readable when the classification is later disagreed with.
+
+    Attributes:
+        domain: The site whose rate fell.
+        previous_rate: Requests per second before.
+        new_rate: Requests per second after.
+        multiplier: The factor applied.
+        outcome: The observation that triggered it.
+        consecutive_failures: Congestion signals in a row, including this
+            one. A rising count while the rate falls means backing off is
+            not yet working.
+        at_minimum: Whether the domain is now held at the configured floor.
+            Worth attention: the crawler has backed off as far as it is
+            permitted to and the site is still unhappy.
+    """
+
+    domain: DomainName
+    previous_rate: float
+    new_rate: float
+    multiplier: float
+    outcome: RateOutcome
+    consecutive_failures: int
+    at_minimum: bool = False
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class RetryAfterApplied(DomainEvent):
+    """A site's explicit ``Retry-After`` was honoured, and the rate cut.
+
+    Distinct from :class:`RetryAfterRegistered`, which records the politeness
+    gate accepting a deadline. This records the *policy* reacting to one, and
+    the two are different facts at different layers: the gate answers "may
+    this domain be contacted right now", and the policy answers "how fast
+    should it be crawled once it may be". A site that asks to be left alone
+    has answered both questions at once, so one header produces both events.
+
+    Both halves matter. Honouring only the deadline would have the crawler
+    wait exactly as long as asked and then resume at the very rate that
+    provoked the request — which is how a crawler gets itself blocked while
+    believing it is being polite.
+
+    Attributes:
+        domain: The site that asked.
+        retry_after_seconds: The delay requested.
+        retry_after_until: When the delay expires.
+        previous_rate: Requests per second before the accompanying decrease.
+        new_rate: Requests per second after it.
+    """
+
+    domain: DomainName
+    retry_after_seconds: float
+    retry_after_until: datetime
+    previous_rate: float
+    new_rate: float
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class RobotsRetrieved(DomainEvent):
+    """A host's ``robots.txt`` was fetched and read.
+
+    Emitted once per origin per cache lifetime rather than per URL, which is
+    what makes it a useful signal: a node emitting one of these per page is a
+    node whose cache is not working.
+
+    Attributes:
+        origin: Scheme, host, and non-default port the file was published at.
+        status: Whether it was fetched, absent, or unreachable.
+        rule_count: Lines applying to this crawler. Zero is ordinary — most
+            files address somebody else.
+        crawl_delay_seconds: The interval the host asked for, or ``None``.
+        content_length: Bytes received.
+    """
+
+    origin: str
+    status: RobotsStatus
+    rule_count: int
+    crawl_delay_seconds: float | None = None
+    content_length: int = 0
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class RobotsDenied(DomainEvent):
+    """A URL was not fetched because ``robots.txt`` forbids it.
+
+    Not a failure, and deliberately not modelled beside one. The crawler asked
+    whether it was permitted to make a request, was told no, and obeyed — which
+    is the protocol working, not the crawler breaking.
+
+    Attributes:
+        url: The URL that was not requested.
+        reason: Why — a disallowing rule, or an unreachable ``robots.txt``.
+        status: Where the rules behind the decision came from.
+        matched_rule: The line that decided it, when a line did.
+    """
+
+    url: URL
+    reason: str
+    status: RobotsStatus
+    matched_rule: str | None = None
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class LinksWithheld(DomainEvent):
+    """A page's links were not placed because it declared ``nofollow``.
+
+    Recorded because the alternative is invisible: a page with fifty links
+    that contributes nothing to the frontier looks exactly like a page with
+    none, and an operator investigating a crawl that stopped expanding needs
+    those two apart.
+
+    Attributes:
+        url: The page that declared the directive.
+        withheld: How many links were discovered and not placed.
+    """
+
+    url: URL
+    withheld: int
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class RetryScheduled(DomainEvent):
+    """A fetch failed transiently and the URL was requeued for another attempt.
+
+    Carries both attempt numbers rather than one. ``attempt_number`` is what
+    just failed and ``next_attempt_number`` is what was scheduled, and a
+    consumer counting either alone would answer a different question: the
+    first says how far into its budget a URL has got, the second says what is
+    now queued.
+
+    Attributes:
+        url: The URL that will be attempted again.
+        domain: Its domain — the thing the backoff was registered against.
+        attempt_number: The attempt that failed, 1-based.
+        next_attempt_number: The attempt now queued.
+        delay_seconds: How long the domain was held before it may be
+            contacted again.
+        failure: A short, stable description of what failed — ``http-503``,
+            ``FetchTimeoutError``.
+        status_code: The response status, when the server answered at all.
+    """
+
+    url: URL
+    domain: DomainName
+    attempt_number: int
+    next_attempt_number: int
+    delay_seconds: float
+    failure: str
+    status_code: int | None = None
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class RetryExhausted(DomainEvent):
+    """A URL failed its last permitted attempt and will not be tried again.
+
+    The event an operator watching for abandoned work reads. Deliberately
+    distinct from a URL that was never retried at all: a ``404`` is a definite
+    answer and costs one request, while this is the crawler giving up on
+    something it believed was temporary and spending its whole budget finding
+    out otherwise.
+
+    Attributes:
+        url: The URL that was given up.
+        domain: Its domain.
+        attempts: How many attempts were made in total.
+        failure: A short, stable description of the final failure.
+        status_code: The final response status, when the server answered.
+    """
+
+    url: URL
+    domain: DomainName
+    attempts: int
+    failure: str
+    status_code: int | None = None

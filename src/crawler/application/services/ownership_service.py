@@ -71,6 +71,20 @@ class OwnershipService:
         """
         return self._resolver.filter_owned(node_id, candidates)
 
+    def members(self) -> Sequence[NodeID]:
+        """Return the physical nodes currently on the ring, in identifier order.
+
+        Distinct from :meth:`ring_snapshot` on cost, which is why it exists
+        separately. A snapshot materialises every *virtual* node — 128,000
+        objects for a 1,000-node ring at the default replica count — because
+        it is built for diagnostics, where the replicas are the interesting
+        part. Anything that only needs to know *which nodes are on the ring*
+        should ask here: a rebuild does that twice per attempt, on every
+        observation, and paying for the replicas each time would make an
+        unchanged cluster the most expensive thing the loop does.
+        """
+        return self._hash_ring.nodes()
+
     def ring_snapshot(self) -> RingSnapshot:
         """Return an immutable view of current ring state, for diagnostics."""
         return RingSnapshot(

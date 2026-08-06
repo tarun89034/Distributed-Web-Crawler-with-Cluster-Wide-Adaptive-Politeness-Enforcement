@@ -2,12 +2,15 @@
 
 These are in-process facts, not a message-broker integration. Each event is
 an immutable dataclass describing something that happened in the domain.
-A dispatcher arrives in a later milestone; until then services construct
-these and emit them as structured log records.
+Services construct them, emit them as structured log records, and publish
+them through the :class:`~crawler.core.interfaces.EventPublisher` port —
+where the dispatcher in ``infrastructure.messaging`` carries them to
+whichever subscribers the composition root registered.
 """
 
 from crawler.core.events.base import DomainEvent
 from crawler.core.events.events import (
+    ClusterRecovered,
     DispatchAllowed,
     DispatchBlocked,
     EnvelopeReceived,
@@ -19,16 +22,28 @@ from crawler.core.events.events import (
     FetchStarted,
     HeartbeatPublished,
     HeartbeatReceived,
+    LinksWithheld,
     MembershipObserved,
     NodeAppeared,
     NodeDisappeared,
     NodeJoined,
     NodeLeft,
+    NodeRecovered,
+    NodeSuspected,
+    NodeUnavailable,
     OwnershipChanged,
+    OwnershipRebuilt,
     ParseCompleted,
     ParseStarted,
+    RateDecreased,
+    RateIncreased,
     RateUpdated,
+    RetryAfterApplied,
     RetryAfterRegistered,
+    RetryExhausted,
+    RetryScheduled,
+    RobotsDenied,
+    RobotsRetrieved,
     TokenConsumed,
     URLAccepted,
     URLDequeued,
@@ -39,6 +54,7 @@ from crawler.core.events.events import (
 )
 
 __all__ = [
+    "ClusterRecovered",
     "DispatchAllowed",
     "DispatchBlocked",
     "DomainEvent",
@@ -51,16 +67,28 @@ __all__ = [
     "FetchStarted",
     "HeartbeatPublished",
     "HeartbeatReceived",
+    "LinksWithheld",
     "MembershipObserved",
     "NodeAppeared",
     "NodeDisappeared",
     "NodeJoined",
     "NodeLeft",
+    "NodeRecovered",
+    "NodeSuspected",
+    "NodeUnavailable",
     "OwnershipChanged",
+    "OwnershipRebuilt",
     "ParseCompleted",
     "ParseStarted",
+    "RateDecreased",
+    "RateIncreased",
     "RateUpdated",
+    "RetryAfterApplied",
     "RetryAfterRegistered",
+    "RetryExhausted",
+    "RetryScheduled",
+    "RobotsDenied",
+    "RobotsRetrieved",
     "TokenConsumed",
     "URLAccepted",
     "URLDequeued",

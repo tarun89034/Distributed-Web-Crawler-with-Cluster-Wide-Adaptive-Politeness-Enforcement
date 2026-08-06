@@ -68,6 +68,34 @@ class FetchContext:
             attempt_number=attempt_number,
         )
 
+    @classmethod
+    def for_url(cls, url: URL, *, now: datetime) -> Self:
+        """Return a context for ``url``, which was never queued.
+
+        For the fetches the crawl does not schedule. ``robots.txt`` is the
+        only one today: it is retrieved on demand when a host is first
+        considered, so no frontier ever held it and no scheduler ever chose
+        it.
+
+        The queue entry is **synthesised**, and that is the honest way round.
+        The alternative is a second fetch method on the port taking a bare
+        URL, which would mean every future concern the context carries —
+        retries, deadlines, budgets — having to be added to two signatures and
+        kept agreed between them. Manufacturing the entry keeps one way to
+        describe a request, and confines the manufacturing to these four lines
+        rather than scattering it across the callers that need it.
+
+        Depth is ``0`` because ``robots.txt`` was not discovered from anything,
+        and the priority is the default because nothing selects on it: a
+        context built here goes straight to a fetcher without passing a
+        frontier or a gate.
+        """
+        return cls(
+            entry=QueueEntry(url=url, depth=0, discovered_at=now),
+            scheduled_at=now,
+            dispatch_started_at=now,
+        )
+
     @property
     def url(self) -> URL:
         """The URL to fetch."""

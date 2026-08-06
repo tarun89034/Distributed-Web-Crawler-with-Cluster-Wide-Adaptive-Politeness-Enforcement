@@ -20,7 +20,14 @@ class DomainPolitenessView:
         requests_per_second: Configured steady-state rate for this domain.
         retry_after_until: Deadline before which the domain refuses traffic,
             or ``None`` when no deadline is in force.
-        blocked: Whether dispatch is currently denied, for either reason.
+        retry_backoff_until: Deadline this crawler set itself after a failed
+            fetch against the domain, or ``None``. Reported apart from
+            ``retry_after_until`` because the two answer different questions:
+            one says the site asked to be left alone, the other says this
+            crawler decided to leave it alone.
+        crawl_delay_seconds: Minimum interval the host's ``robots.txt`` asks
+            for between requests, or ``None`` when it asks for none.
+        blocked: Whether dispatch is currently denied, for any of the reasons.
         last_dispatch_at: When this domain last released a URL, or ``None``.
         queued_dispatches: Count of dispatches this domain has been granted.
     """
@@ -33,11 +40,23 @@ class DomainPolitenessView:
     blocked: bool
     last_dispatch_at: datetime | None
     queued_dispatches: int
+    crawl_delay_seconds: float | None = None
+    retry_backoff_until: datetime | None = None
 
     @property
     def is_retry_after_active(self) -> bool:
         """Whether a Retry-After deadline is the reason this domain is held."""
         return self.retry_after_until is not None
+
+    @property
+    def is_retry_backoff_active(self) -> bool:
+        """Whether a retry backoff is holding this domain."""
+        return self.retry_backoff_until is not None
+
+    @property
+    def has_crawl_delay(self) -> bool:
+        """Whether this domain's host asks for an interval between requests."""
+        return self.crawl_delay_seconds is not None
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -71,6 +90,22 @@ class PolitenessSnapshot:
     def retry_after_domains(self) -> tuple[DomainName, ...]:
         """Domains held by an explicit Retry-After deadline, in name order."""
         return tuple(view.domain for view in self.domains if view.is_retry_after_active)
+
+    @property
+    def retry_backoff_domains(self) -> tuple[DomainName, ...]:
+        """Domains held by a retry backoff this crawler set, in name order."""
+        return tuple(view.domain for view in self.domains if view.is_retry_backoff_active)
+
+    @property
+    def crawl_delay_domains(self) -> tuple[DomainName, ...]:
+        """Domains whose host asks for an interval between requests, in name order.
+
+        Every domain carrying a ``Crawl-delay``, not only the ones waiting on
+        one right now. That is the useful figure: it says how much of the crawl
+        is running under a site-imposed pace, which is a property of the sites
+        being crawled rather than of this instant.
+        """
+        return tuple(view.domain for view in self.domains if view.has_crawl_delay)
 
     @property
     def token_counts(self) -> Mapping[DomainName, float]:

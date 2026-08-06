@@ -653,9 +653,10 @@ class TestDeduplicationService:
         # depends only on BloomRepository."
         signature = inspect.signature(DeduplicationService.__init__)
         parameters = [name for name in signature.parameters if name != "self"]
-        # The fingerprinter and the clock are both core-level ports, not
-        # stores: the service still reaches no persistence but the filter.
-        assert parameters == ["repository", "fingerprinter", "clock"]
+        # The fingerprinter, the clock, and the event publisher are all
+        # core-level ports, not stores: the service still reaches no
+        # persistence but the filter.
+        assert parameters == ["repository", "fingerprinter", "clock", "events"]
 
     async def test_it_works_against_any_port_implementation(self) -> None:
         # Structural typing, and proof nothing about Redis leaked upward.

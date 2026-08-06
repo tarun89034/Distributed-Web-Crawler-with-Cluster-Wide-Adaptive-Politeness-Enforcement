@@ -4,8 +4,13 @@ import time
 from datetime import datetime
 
 from crawler.core.clock import Clock, system_clock
-from crawler.core.events import MembershipObserved, NodeAppeared, NodeDisappeared
-from crawler.core.interfaces import HeartbeatRepository
+from crawler.core.events import (
+    DomainEvent,
+    MembershipObserved,
+    NodeAppeared,
+    NodeDisappeared,
+)
+from crawler.core.interfaces import EventPublisher, HeartbeatRepository
 from crawler.core.logging import get_logger
 from crawler.core.models import MembershipDiff, MembershipSnapshot
 from crawler.core.value_objects import NodeID
@@ -47,6 +52,7 @@ class MembershipMonitor:
         repository: HeartbeatRepository,
         *,
         clock: Clock | None = None,
+        events: EventPublisher | None = None,
     ) -> None:
         """Initialise the monitor.
 
@@ -54,6 +60,8 @@ class MembershipMonitor:
             repository: Where heartbeats are read from. The store expires
                 them on its own, so "unexpired" is the store's judgement
                 about key lifetime, not a liveness decision taken here.
+            events: Where this service's events are published, or ``None``
+                to leave them as log records only.
             clock: Source of the observation timestamp; injectable so tests
                 assert exact ages and instants.
         """
@@ -61,6 +69,12 @@ class MembershipMonitor:
         self._clock = clock if clock is not None else system_clock
         self._latest: MembershipSnapshot | None = None
         self._latest_diff: MembershipDiff | None = None
+        self._events = events
+
+    def _publish(self, event: DomainEvent) -> None:
+        """Publish ``event``, if anything is listening."""
+        if self._events is not None:
+            self._events.publish(event)
 
     @property
     def latest(self) -> MembershipSnapshot | None:
@@ -140,6 +154,7 @@ class MembershipMonitor:
             status=heartbeat.status,
             cluster_size=snapshot.cluster_size,
         )
+        self._publish(event)
         _logger.info(
             "node appeared",
             extra={
@@ -177,6 +192,7 @@ class MembershipMonitor:
             last_status=last.status,
             cluster_size=snapshot.cluster_size,
         )
+        self._publish(event)
         _logger.info(
             "node missing from latest observation",
             extra={
@@ -198,6 +214,7 @@ class MembershipMonitor:
     def _report_observation(self, snapshot: MembershipSnapshot, elapsed: float) -> None:
         """Record the observation itself."""
         event = MembershipObserved(snapshot=snapshot, latency_seconds=elapsed)
+        self._publish(event)
         _logger.info(
             "membership observed",
             extra={

@@ -35,6 +35,14 @@ REASON_RATE_LIMITED: Final = "rate-limited"
 #: The domain asked to be left alone until a deadline.
 REASON_RETRY_AFTER: Final = "retry-after"
 
+#: The host's ``robots.txt`` asks for a longer interval than has elapsed
+#: since this domain last released a URL.
+REASON_CRAWL_DELAY: Final = "crawl-delay"
+
+#: A fetch against this domain failed and is being backed off before the
+#: crawler tries again. The crawler's own decision, unlike the three above.
+REASON_RETRY_BACKOFF: Final = "retry-backoff"
+
 #: Sentinel rank for a domain that has never dispatched, so it sorts ahead
 #: of every domain that has.
 _NEVER_DISPATCHED: Final = -1
@@ -60,6 +68,17 @@ class DomainPolitenessState:
             frozen test clock — and rotation must still be a total order.
         retry_after_until: Deadline before which dispatch is refused
             outright, or ``None``.
+        retry_backoff_until: Deadline the crawler set itself after a failed
+            fetch, or ``None``. Held apart from ``retry_after_until`` even
+            though both are deadlines: one is the site's instruction and one
+            is this crawler's decision, and folding them together would let a
+            backoff overwrite a ``Retry-After`` the site is entitled to have
+            honoured.
+        crawl_delay_seconds: Interval the host's ``robots.txt`` asks for
+            between requests, or ``None``. Measured from
+            ``last_dispatch_at``, so a domain that has never dispatched is
+            never held by it — a first request cannot be too soon after a
+            previous one that does not exist.
         dispatch_count: How many dispatches this domain has been granted.
     """
 
@@ -69,6 +88,8 @@ class DomainPolitenessState:
     last_dispatch_at: datetime | None = None
     last_dispatch_sequence: int = _NEVER_DISPATCHED
     retry_after_until: datetime | None = None
+    retry_backoff_until: datetime | None = None
+    crawl_delay_seconds: float | None = None
     dispatch_count: int = 0
 
 
@@ -76,14 +97,37 @@ class DomainPolitenessState:
 class PolitenessController:
     """Decides whether a domain may be contacted, and records that it was.
 
-    Two independent brakes, checked in that order:
+    Four independent brakes, checked in that order:
 
     1. **Retry-After.** An explicit deadline from the site. While it holds,
        dispatch is refused no matter how many tokens are available — the
        site asked to be left alone, and a full bucket is not permission to
        ignore that.
-    2. **Token bucket.** The configured steady-state rate with a burst
+    2. **Retry backoff.** A deadline this crawler set itself after a fetch
+       against the domain failed. The one brake here that is the crawler's
+       own decision rather than the site's instruction or the operator's
+       configuration, which is why it is held separately from the deadline
+       above rather than reusing it.
+    3. **Crawl-delay.** The interval the host's ``robots.txt`` asks for
+       between requests, measured from this domain's last dispatch.
+    4. **Token bucket.** The configured steady-state rate with a burst
        allowance.
+
+    **A domain waits for the longest of the four, never the shortest.** They
+    are not alternatives to choose between: each expresses a separate promise,
+    and satisfying one says nothing about the others. A host asking for thirty
+    seconds between requests has not thereby consented to the burst its token
+    bucket would otherwise permit, and a full bucket is not an argument against
+    a deadline the host set itself. Taking the maximum is what makes adding a
+    brake always slow the crawler down and never speed it up — and it is why a
+    fourth one could be added here without revisiting the other three.
+
+    That is also why the ``Crawl-delay`` is enforced here rather than by the
+    rate policy. A policy answers *how fast may this domain be crawled* and may
+    revise its answer as evidence arrives; a published delay is not evidence
+    and is not open to revision, so it belongs beside ``Retry-After`` — with
+    the instructions — rather than among the inferences. An adaptive policy
+    that had learned a faster rate cannot override it.
 
     Domains are tracked lazily: state is created the first time a domain is
     seen, starting with a full bucket so a newly discovered site can be
@@ -302,6 +346,83 @@ class PolitenessController:
         if state is not None:
             state.retry_after_until = None
 
+    def register_retry_backoff(self, domain: DomainName, seconds: float) -> None:
+        """Leave ``domain`` alone for at least ``seconds`` from now.
+
+        Satisfies the :class:`~crawler.core.interfaces.RetryBackoffSink` port
+        structurally, so the crawl orchestrator can report a backoff without
+        naming this class.
+
+        **Extends rather than replaces.** A deadline further out than the one
+        being registered is kept, because a domain failing repeatedly is
+        asking to be left alone for longer each time and a later registration
+        that moved the deadline earlier would let a flurry of failures shorten
+        the wait. Deliberately the same direction as
+        :meth:`_ready_at`'s longest-of rule, one level down.
+
+        A backoff of zero is recorded as no backoff rather than as a deadline
+        that has already passed, which keeps the fast path in
+        :meth:`_blocking_reason` reading no clock for the overwhelming
+        majority of domains that have never failed.
+
+        Raises:
+            RateLimiterError: If ``seconds`` is negative — a backoff into the
+                past is not a wait anyone could serve.
+        """
+        if seconds < 0:
+            raise RateLimiterError(f"retry backoff seconds must be >= 0, got {seconds}")
+        state = self._state_for(domain)
+        if seconds == 0:
+            return
+        until = self._clock() + timedelta(seconds=seconds)
+        if state.retry_backoff_until is None or until > state.retry_backoff_until:
+            state.retry_backoff_until = until
+
+    def clear_retry_backoff(self, domain: DomainName) -> None:
+        """Drop any retry backoff held against ``domain``.
+
+        For an operator intervening, and for the tests. Nothing on the crawl
+        path calls this: a backoff expires on its own, and clearing one
+        because a *different* URL on the domain succeeded would discard
+        evidence about the host gathered from the URL that failed.
+        """
+        state = self._states.get(domain)
+        if state is not None:
+            state.retry_backoff_until = None
+
+    def retry_backoff_for(self, domain: DomainName) -> datetime | None:
+        """Return ``domain``'s active retry backoff deadline, if any."""
+        state = self._states.get(domain)
+        if state is None or state.retry_backoff_until is None:
+            return None
+        return state.retry_backoff_until if self._clock() < state.retry_backoff_until else None
+
+    def register_crawl_delay(self, domain: DomainName, seconds: float | None) -> None:
+        """Require at least ``seconds`` between dispatches for ``domain``.
+
+        Satisfies the :class:`~crawler.core.interfaces.CrawlDelaySink` port
+        structurally, so whatever holds a robots verdict can report the figure
+        without naming this class.
+
+        ``None`` or a non-positive value clears any delay held. Clearing
+        matters as much as setting: a host that has removed its ``Crawl-delay``
+        has asked to be crawled at the ordinary rate again, and a delay that
+        outlived the line that created it would be this crawler inventing a
+        restriction nobody published.
+
+        Idempotent by construction, which is what makes it safe to call on
+        every dispatch: the caller holds a verdict rather than a change
+        notification, and comparing the two to decide whether to report would
+        put the tracking of what politeness already knows in the wrong place.
+        """
+        state = self._state_for(domain)
+        state.crawl_delay_seconds = seconds if seconds is not None and seconds > 0 else None
+
+    def crawl_delay_for(self, domain: DomainName) -> float | None:
+        """Return the interval ``domain`` is held to between requests, if any."""
+        state = self._states.get(domain)
+        return None if state is None else state.crawl_delay_seconds
+
     def set_rate(self, domain: DomainName, requests_per_second: float) -> None:
         """Retune ``domain``'s steady-state rate directly, keeping its balance.
 
@@ -417,18 +538,62 @@ class PolitenessController:
                 return REASON_RETRY_AFTER
             # Expired: clear it lazily so the check stays cheap.
             state.retry_after_until = None
+        if state.retry_backoff_until is not None:
+            if self._clock() < state.retry_backoff_until:
+                return REASON_RETRY_BACKOFF
+            state.retry_backoff_until = None
+        if self._crawl_delay_until(state) is not None:
+            return REASON_CRAWL_DELAY
         if state.bucket.peek() < 1.0:
             return REASON_RATE_LIMITED
         return None
 
-    def _ready_at(self, state: DomainPolitenessState, now: datetime) -> datetime | None:
-        """Return when ``state`` becomes dispatchable, or ``None`` if it is."""
-        if state.retry_after_until is not None and now < state.retry_after_until:
-            return state.retry_after_until
-        wait = state.bucket.time_until_next_token()
-        if wait <= 0:
+    def _crawl_delay_until(self, state: DomainPolitenessState) -> datetime | None:
+        """Return when ``state``'s crawl delay elapses, or ``None`` if it has.
+
+        ``None`` also covers a domain with no delay and one that has never
+        dispatched — in both cases there is nothing to have waited since, and
+        the clock is not read at all.
+        """
+        delay = state.crawl_delay_seconds
+        if delay is None or state.last_dispatch_at is None:
             return None
-        return now + timedelta(seconds=wait)
+        ready_at = state.last_dispatch_at + timedelta(seconds=delay)
+        return ready_at if self._clock() < ready_at else None
+
+    def _ready_at(self, state: DomainPolitenessState, now: datetime) -> datetime | None:
+        """Return when ``state`` becomes dispatchable, or ``None`` if it is.
+
+        The **latest** of the outstanding constraints, not the earliest. Waking
+        at the first one to clear would produce a worker that woke, found the
+        domain still held by another, and slept again — busy-waiting dressed up
+        as a schedule.
+
+        Written as running comparisons rather than a list and a ``max``: this
+        runs once per tracked domain inside :meth:`next_wakeup`, which every
+        idle crawl worker calls, and a list allocated per domain per wakeup is
+        garbage created on the one path that exists to avoid doing work.
+        """
+        latest: datetime | None = None
+
+        deadline = state.retry_after_until
+        if deadline is not None and now < deadline:
+            latest = deadline
+
+        backoff = state.retry_backoff_until
+        if backoff is not None and now < backoff and (latest is None or backoff > latest):
+            latest = backoff
+
+        delayed = self._crawl_delay_until(state)
+        if delayed is not None and (latest is None or delayed > latest):
+            latest = delayed
+
+        wait = state.bucket.time_until_next_token()
+        if wait > 0:
+            refilled = now + timedelta(seconds=wait)
+            if latest is None or refilled > latest:
+                latest = refilled
+        return latest
 
     def _view_for(self, state: DomainPolitenessState) -> DomainPolitenessView:
         now = self._clock()
@@ -437,14 +602,24 @@ class PolitenessController:
             if state.retry_after_until is not None and now < state.retry_after_until
             else None
         )
+        active_backoff = (
+            state.retry_backoff_until
+            if state.retry_backoff_until is not None and now < state.retry_backoff_until
+            else None
+        )
         tokens = state.bucket.peek()
+        delayed = self._crawl_delay_until(state) is not None
         return DomainPolitenessView(
             domain=state.domain,
             available_tokens=tokens,
             capacity=state.bucket.capacity,
             requests_per_second=state.requests_per_second,
             retry_after_until=active_deadline,
-            blocked=active_deadline is not None or tokens < 1.0,
+            retry_backoff_until=active_backoff,
+            crawl_delay_seconds=state.crawl_delay_seconds,
+            blocked=(
+                active_deadline is not None or active_backoff is not None or delayed or tokens < 1.0
+            ),
             last_dispatch_at=state.last_dispatch_at,
             queued_dispatches=state.dispatch_count,
         )
@@ -461,7 +636,12 @@ class PolitenessController:
         return state.retry_after_until if self._clock() < state.retry_after_until else None
 
     def __repr__(self) -> str:
+        delayed = sum(1 for state in self._states.values() if state.crawl_delay_seconds is not None)
+        backed_off = sum(
+            1 for state in self._states.values() if state.retry_backoff_until is not None
+        )
         return (
             f"PolitenessController(domains={len(self._states)}, "
+            f"crawl_delayed={delayed}, backed_off={backed_off}, "
             f"policy={self._rate_policy!r}, capacity={self._capacity})"
         )

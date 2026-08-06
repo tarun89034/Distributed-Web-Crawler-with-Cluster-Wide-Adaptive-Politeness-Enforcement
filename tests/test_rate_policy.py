@@ -131,9 +131,14 @@ class TestRateFeedback:
 
     def test_carries_no_domain(self) -> None:
         # The domain is passed alongside it, so duplicating it here would
-        # create two fields that could disagree.
+        # create two fields that could disagree. Asserted as an absence
+        # rather than an exact field set: adaptive control later added the
+        # evidence behind an outcome — latency, status, Retry-After — and
+        # pinning the whole set would have made this test object to any new
+        # field rather than to the one it exists to keep out.
         fields = {field.name for field in dataclasses.fields(some_feedback())}
-        assert fields == {"outcome", "observed_at"}
+        assert "domain" not in fields
+        assert {"outcome", "observed_at"} <= fields
 
 
 class TestControllerUsesThePolicy:

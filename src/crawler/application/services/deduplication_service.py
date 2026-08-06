@@ -3,8 +3,8 @@
 from collections.abc import Iterable, Sequence
 
 from crawler.core.clock import Clock, system_clock
-from crawler.core.events import URLAccepted, URLSeen
-from crawler.core.interfaces import BloomRepository, URLFingerprinter
+from crawler.core.events import DomainEvent, URLAccepted, URLSeen
+from crawler.core.interfaces import BloomRepository, EventPublisher, URLFingerprinter
 from crawler.core.logging import get_logger
 from crawler.core.models import BloomSnapshot, DeduplicationResult
 from crawler.core.normalization import normalize_url
@@ -47,6 +47,7 @@ class DeduplicationService:
         fingerprinter: URLFingerprinter,
         *,
         clock: Clock | None = None,
+        events: EventPublisher | None = None,
     ) -> None:
         """Initialise the service.
 
@@ -62,10 +63,13 @@ class DeduplicationService:
                 at. The composition root passes one object to both.
             clock: Source of decision timestamps; injectable so tests assert
                 exact values rather than a range.
+            events: Where this service's events are published, or ``None``
+                to leave them as log records only.
         """
         self._repository = repository
         self._fingerprinter = fingerprinter
         self._clock = clock if clock is not None else system_clock
+        self._events = events
         # The most recently observed fill, used to qualify a positive
         # verdict. Populated only by `snapshot()`: reading the fill scans the
         # whole bit array, and doing that per URL would put an O(m) operation
@@ -173,10 +177,15 @@ class DeduplicationService:
             return None
         return self._last_snapshot.estimated_false_positive_rate
 
-    @staticmethod
-    def _log_accepted(url: URL, result: DeduplicationResult) -> None:
+    def _publish(self, event: DomainEvent) -> None:
+        """Publish ``event``, if anything is listening."""
+        if self._events is not None:
+            self._events.publish(event)
+
+    def _log_accepted(self, url: URL, result: DeduplicationResult) -> None:
         """Record that a URL entered the crawl for the first time."""
         event = URLAccepted(url=url, fingerprint=result.fingerprint)
+        self._publish(event)
         _logger.info(
             "url accepted",
             extra={
@@ -188,8 +197,7 @@ class DeduplicationService:
             },
         )
 
-    @staticmethod
-    def _log_seen(url: URL, result: DeduplicationResult) -> None:
+    def _log_seen(self, url: URL, result: DeduplicationResult) -> None:
         """Record that a URL was suppressed as already known.
 
         At DEBUG rather than INFO. Most links on most pages point somewhere
@@ -198,6 +206,7 @@ class DeduplicationService:
         reasoning the scheduler applies to blocked dispatches.
         """
         event = URLSeen(url=url, fingerprint=result.fingerprint)
+        self._publish(event)
         _logger.debug(
             "url already seen",
             extra={

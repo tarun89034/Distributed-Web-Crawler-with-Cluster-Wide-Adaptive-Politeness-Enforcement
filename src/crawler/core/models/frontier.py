@@ -1,11 +1,12 @@
 """Frontier models: queued work and the frontier's own metrics view."""
 
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
 from types import MappingProxyType
 
 from crawler.core.domain import CrawlPriority
+from crawler.core.exceptions import ValidationError
 from crawler.core.value_objects import URL, DomainName
 
 
@@ -19,6 +20,17 @@ class QueueEntry:
         discovered_at: UTC time at which the URL was first seen.
         priority: Scheduling priority within the frontier.
         parent: The URL on which this one was discovered, if any.
+        attempt: Which fetch attempt this entry represents, 1-based. Carried
+            **on the entry** rather than in a table beside the frontier, and
+            that is the whole of the retry milestone's state design. A queued
+            entry is the only thing that survives a restart, so a count held
+            anywhere else would reset on recovery and let a permanently
+            unreachable host be retried from scratch forever. It also keeps
+            the count bounded by construction: there is exactly one per queued
+            URL, and it disappears when the URL does.
+
+    Raises:
+        ValidationError: If ``attempt`` is below 1.
     """
 
     url: URL
@@ -26,6 +38,28 @@ class QueueEntry:
     discovered_at: datetime
     priority: CrawlPriority = CrawlPriority.NORMAL
     parent: URL | None = None
+    attempt: int = 1
+
+    def __post_init__(self) -> None:
+        if self.attempt < 1:
+            raise ValidationError(f"attempt must be >= 1, got {self.attempt}")
+
+    @property
+    def is_retry(self) -> bool:
+        """Whether this entry has already been attempted at least once."""
+        return self.attempt > 1
+
+    def for_retry(self) -> "QueueEntry":
+        """Return this entry as its next attempt.
+
+        Everything else is preserved deliberately. ``discovered_at`` still
+        records when the URL was *first* seen, so queue-age metrics keep
+        measuring the thing they were built to measure rather than resetting
+        each time a host times out. ``priority`` is unchanged because
+        promoting a retry would let one failing domain crowd out healthy work,
+        and demoting one would bury a URL that is probably fine.
+        """
+        return replace(self, attempt=self.attempt + 1)
 
     @property
     def domain(self) -> DomainName:

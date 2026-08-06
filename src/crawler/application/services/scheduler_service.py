@@ -3,8 +3,8 @@
 from collections.abc import Sequence
 from datetime import datetime
 
-from crawler.core.events import DispatchBlocked, URLDequeued, URLQueued
-from crawler.core.interfaces import DispatchGate, Frontier
+from crawler.core.events import DispatchBlocked, DomainEvent, URLDequeued, URLQueued
+from crawler.core.interfaces import DispatchGate, EventPublisher, Frontier
 from crawler.core.logging import get_logger
 from crawler.core.models import (
     DispatchCandidate,
@@ -58,6 +58,7 @@ class SchedulerService:
         gate: DispatchGate | None = None,
         *,
         lookahead: int | None = None,
+        events: EventPublisher | None = None,
     ) -> None:
         """Initialise the scheduler.
 
@@ -67,6 +68,8 @@ class SchedulerService:
             lookahead: Candidates considered per dispatch. Defaults to one
                 when ungated, and must be given when a gate is supplied that
                 can deny — otherwise a blocked head would stall the node.
+            events: Where this service's events are published, or ``None``
+                to leave them as log records only.
 
         Raises:
             ValueError: If ``lookahead`` is not positive.
@@ -76,6 +79,18 @@ class SchedulerService:
         self._frontier = frontier
         self._gate = gate
         self._lookahead = lookahead if lookahead is not None else _UNGATED_LOOKAHEAD
+        self._events = events
+
+    def _publish(self, event: DomainEvent) -> None:
+        """Publish ``event``, if anything is listening.
+
+        Called only *outside* the inspect-to-consume window — after ``take``
+        has already returned — so a publisher, whatever its strategy, can
+        never open a suspension point inside it. The port being synchronous
+        makes that structural rather than a convention.
+        """
+        if self._events is not None:
+            self._events.publish(event)
 
     async def submit(self, entry: QueueEntry) -> None:
         """Accept ``entry`` into the frontier.
@@ -93,6 +108,7 @@ class SchedulerService:
             depth=entry.depth,
             frontier_depth=depth,
         )
+        self._publish(event)
         _logger.info(
             "url queued",
             extra={
@@ -133,6 +149,7 @@ class SchedulerService:
 
         depth = await self._frontier.size()
         event = URLDequeued(url=entry.url, priority=entry.priority, frontier_depth=depth)
+        self._publish(event)
         _logger.info(
             "url dispatched",
             extra={
@@ -203,6 +220,7 @@ class SchedulerService:
             url=decision.candidate.entry.url,
             reason=decision.reason,
         )
+        self._publish(event)
         _logger.debug(
             "dispatch blocked",
             extra={

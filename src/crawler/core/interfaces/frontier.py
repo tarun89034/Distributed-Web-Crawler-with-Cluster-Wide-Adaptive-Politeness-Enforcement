@@ -1,8 +1,19 @@
 """Frontier port: the queue of URLs waiting to be dispatched.
 
+The *scheduling* queue a single node dispatches from, and the only port the
+scheduler knows about.
+
+**Durability is not visible here, deliberately.** Whether queued work survives
+the process is a property of the implementation behind this port, not of the
+contract: ``LocalFrontier`` keeps it in memory and ``DurableFrontier``
+journals it, and every method below means exactly the same thing either way.
+That is what lets durability be a deployment decision rather than a code path
+— nothing above this file learns which one it was given.
+
 Distinct from :class:`~crawler.core.interfaces.FrontierRepository`, which
-describes a durable, domain-partitioned store for a later milestone. This
-port is the *scheduling* queue a single node dispatches from.
+describes a *domain-partitioned* store and has no implementation. Persistence
+arrived through this port instead, since what needed to survive was the
+dispatch queue rather than a per-domain index.
 """
 
 from collections.abc import Sequence

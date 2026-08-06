@@ -560,15 +560,18 @@ components:
 | *How is that rate enforced?* | `TokenBucket`, inside `PolitenessController` |
 
 The controller no longer reads `CRAWLER_RATE_DEFAULT_RPS` itself; it asks
-`RatePolicy.current_rate(domain)` when it first sees a domain. The only
-implementation is `ConstantRatePolicy`, which returns the configured rate for
-every domain — exactly the previous behaviour, now expressed as a policy
-rather than assumed.
+`RatePolicy.current_rate(domain)` when it first sees a domain. Two
+implementations exist: `ConstantRatePolicy`, which returns the configured rate
+for every domain, and `AdaptiveRatePolicy`, which returns what each domain has
+been observed to tolerate. The politeness controller cannot tell them apart,
+and `CRAWLER_RATE_ADAPTIVE` chooses between them at the composition root.
 
 Note what stayed behind: **burst capacity is not a policy concern.** The
 policy answers "how fast", which the bucket's refill rate expresses.
 Capacity describes how bursty the enforcement mechanism is willing to be, and
-remains configuration.
+remains configuration — a decision the adaptive controller inherited rather
+than revisited, since adapting capacity as well would put two dials on one
+signal.
 
 `RatePolicy.update_rate(domain, feedback)` is the reporting side.
 `RateFeedback` carries a `RateOutcome` — success, throttled, server error,
@@ -581,23 +584,25 @@ Feedback deliberately carries no domain of its own, since the policy receives
 the domain alongside it; duplicating it would create two fields that could
 disagree.
 
-#### How the adaptive (AIMD) controller will fit
+#### How the adaptive (AIMD) controller fitted
 
-Nothing about *choosing* rates happens yet — the constant policy ignores
-every observation, which is its contract rather than an omission. Adaptive
-control replaces that one class, and the seams it needs already exist:
+Adaptive control replaced exactly one class, and every seam it needed was
+already here. This is the record of which ones, since the claim that a port
+paid for itself is worth checking rather than asserting:
 
-| Seam | Purpose |
+| Seam | What it turned out to be for |
 |---|---|
-| `RatePolicy` | Where AIMD lives. It observes outcomes via `update_rate` and answers `current_rate` — additive increase on sustained success, multiplicative decrease on throttling or errors. |
-| `PolitenessController.record_feedback(...)` | Passes an observation to the policy and re-syncs the bucket if the rate moved. Already wired; with the constant policy it is a no-op. |
-| `TokenBucket.set_refill_rate(...)` | Credits elapsed time at the *old* rate before switching, so retuning never retroactively reprices time already served and the existing balance survives. |
-| `register_retry_after(...)` | The "back off hard" path, independent of any rate. |
+| `RatePolicy` | Where AIMD lives. `AdaptiveRatePolicy` implements it over a `RateController`; nothing downstream was given a name for either. |
+| `PolitenessController.record_feedback(...)` | Passes an observation to the policy and re-syncs the bucket if the rate moved. Written for this and used unchanged — with the constant policy it was a no-op, and that was the only difference. |
+| `TokenBucket.set_refill_rate(...)` | Credits elapsed time at the *old* rate before switching, so retuning never retroactively reprices time already served and the existing balance survives. Called with a changed value for the first time. |
+| `register_retry_after(...)` | The "back off hard" path, independent of any rate. Now driven by `RateFeedbackProcessor` alongside the rate decrease. |
 
-Nothing else changes. The gate, the frontier, the scheduler, and the
+Nothing else changed. The gate, the frontier, the scheduler, and the
 round-robin consume whatever rate the bucket currently holds and have no
 opinion about how it was chosen. `PolitenessController.set_rate` remains as a
 manual operational override that bypasses the policy.
+
+The full design is in *Adaptive rate control* below.
 
 ### Backpressure
 
@@ -655,12 +660,15 @@ It carries the work item plus `request_id`, `attempt_number`, `scheduled_at`,
 and `dispatch_started_at`. The two timestamps are separate on purpose:
 `scheduled_at` is fixed when the scheduler selects the entry, while
 `dispatch_started_at` moves per attempt, so together they give both the work
-item's total age and this attempt's age. Today they are always equal —
-nothing retries — and `attempt_number` is always `1`.
+item's total age and this attempt's age. `attempt_number` is filled from
+`QueueEntry.attempt`, so a retry arrives at the fetcher knowing which attempt
+it is — see [Retry of failed fetches](#retry-of-failed-fetches).
 
-The shape also keeps the signature stable. Retries, deadlines, and trace
-identifiers extend the context rather than growing `fetch()`'s parameter
-list, so the `Fetcher` port stops changing once callers pass a context.
+The shape also keeps the signature stable. Deadlines and trace identifiers
+extend the context rather than growing `fetch()`'s parameter list, so the
+`Fetcher` port stops changing once callers pass a context. Retries were the
+first concern to take that route, and they did so without touching the port
+at all.
 
 ### The parsing layer
 
@@ -728,8 +736,66 @@ this node.
 The same reasoning covers `<meta name="robots">`. The parser records
 `noindex` and `nofollow`; it does not suppress extraction because a page
 asked it to. `test_directives_are_recorded_not_obeyed` pins that: a page
-declaring `nofollow` still yields its links, and what to do about the
-declaration is a later milestone's decision on later milestones' terms.
+declaring `nofollow` still yields its links.
+
+Those declarations are now **acted on** — in `CrawlerService`, one layer up.
+The parser still reports and still decides nothing, which is the point: the
+directive is a fact about the document, and withholding a page's links is a
+decision about the crawl. Guards in `test_robots.py` fail the build if the
+parser module ever names `Disallow`, `Crawl-delay`, or `RobotsPolicy`.
+
+### Robots enforcement
+
+`robots.txt` is retrieved, parsed, cached, and obeyed by
+`CachingRobotsPolicy` in `infrastructure/http`, behind the `RobotsPolicy`
+port. Four decisions shape it.
+
+**The check sits between dispatch and fetch, and nowhere else.** Three
+properties make that the only place it fits:
+
+- It is *after* `SchedulerService.dispatch_next` has returned, so it cannot
+  open a suspension point inside the inspect-to-consume window — which has
+  none and must keep having none, or a concurrent dispatcher could consume an
+  entry other than the one it inspected.
+- It is on the *one* path every URL takes. Seeds, local discoveries, and work
+  forwarded in by peers all converge on the frontier, so one check covers
+  three admission routes; enforcing at admission would need it in three
+  places.
+- It runs on the node that *owns* the domain, which is the node that would
+  fetch it. Each node therefore retrieves `robots.txt` only for hosts it is
+  responsible for, and the cache partitions itself along the ring with
+  nothing coordinating it. Checking at admission would put rules for every
+  domain on every node.
+
+**Matching lives in infrastructure, behind a port.** RFC 9309's longest-match
+precedence is an algorithm, and algorithms here sit beside consistent hashing
+and the token bucket rather than in the domain model. `core/models/robots.py`
+holds what a host published; `RobotsMatcher` decides what it means for a
+path. Literal prefixes — nearly every rule on the web — are matched with
+`str.startswith` and never reach the regular-expression engine, which is
+worth 2–3× on the dispatch path.
+
+**One retrieval per origin per TTL, however many workers ask.** The first
+caller to find nothing held issues the request; every other caller for that
+origin waits on the same one. Without it, a node coming up with thirty-two
+workers and a frontier full of one host would open thirty-two connections to
+fetch one small file — the exact behaviour the protocol exists to prevent,
+performed while asking permission to behave well.
+
+**A `Crawl-delay` is enforced by the politeness gate, not the policy.** The
+policy decides *whether*; the controller decides *when*, and already owns
+every other reason a domain waits. A domain waits for the longest of its
+outstanding constraints — `Retry-After`, `Crawl-delay`, token bucket — never
+the shortest, because each is a separate promise and satisfying one says
+nothing about the others. That is also why the delay is not a rate-policy
+concern: a policy answers "how fast may this be crawled" and revises its
+answer as evidence arrives, while a published delay is an instruction and is
+not open to revision. An adaptive policy that has learned a faster rate
+cannot override it.
+
+The verdict carries the delay outward and `CrawlerService` reports it through
+the `CrawlDelaySink` port, so the policy stays a pure question-answerer with
+no side effects and the application layer never names `PolitenessController`.
 
 #### Extraction rules
 
@@ -758,6 +824,139 @@ Measured with the standard library's `html.parser` backend on 50-link pages:
 ~3.2 ms per page, ~300 pages/s, ~15,500 links/s, and flat from 100 to 1,000
 pages. The backend is a constructor argument, so `lxml` can be selected where
 it is installed; the default avoids a compiled dependency.
+
+## Event dispatch
+
+Thirty-nine domain events existed, fully modelled, from the milestones that
+introduced their subsystems — constructed, given ids, written into a log
+record, and dropped. Milestone 17 gave **twenty-four of them** somewhere to
+go without changing a single one of them. Milestone 18 added two more, which
+brings the definitions to forty-one and the published set to twenty-six.
+
+The fifteen that are not published are not an oversight, and the split is
+worth holding in mind when reading the stream. Ten are constructed inside
+adapters — `TokenConsumed`, `RateIncreased`, `RobotsRetrieved` and their like
+— and reach a log record only, because publishing is an application-layer act;
+widening the stream to include them needs the same `EventPublisher` port
+passed one layer down rather than a new seam. Five are defined and constructed
+nowhere at all, superseded by more specific events before the subsystems that
+would have emitted them were built.
+
+### Why the publisher and the dispatcher are different ports
+
+A service in the middle of orchestrating a crawl needs exactly one
+capability: hand over a fact and carry on. `EventPublisher` is that single
+method, and it is the only eventing port the application layer is permitted
+to name. `EventDispatcher` adds `subscribe` and `unsubscribe`, and is
+consumed only at the composition root.
+
+The split is enforced by the type system rather than by convention. The
+services are handed the *same object*, typed as `EventPublisher`; a service
+that wanted to register a subscriber mid-crawl could not, because the type it
+holds has no such method. That matters because registration is a wiring
+decision, wiring happens once in one place, and a service that could
+subscribe things at runtime would be a second composition root.
+
+### Why every eventing method is synchronous
+
+Publishing happens between a dispatch and a fetch, inside politeness
+bookkeeping, and inside the scheduler's `dispatch_next`. A synchronous
+signature is a **structural guarantee** that no publish site can introduce a
+suspension point into a path that must not have one — the inspect-to-consume
+window most of all, where an `await` would let a concurrent dispatcher consume
+an entry other than the one it inspected.
+
+The relationship between publication and delivery is the dispatch *strategy's*
+business, not the signature's: an inline dispatcher delivers before `publish`
+returns, a queued one after, and the signature is identical either way. That
+is precisely what lets the strategy be configuration rather than code.
+
+Subscribers are synchronous for the matching reason. They are observers of
+facts, not participants in the crawl, and an observer that needs I/O should
+buffer locally and flush on its own schedule rather than borrow the crawl's
+event-loop time.
+
+### Two strategies behind one port
+
+The same shape the frontier and the rate policy take: the composition root
+chooses, and nothing above the port can tell which it got.
+
+`InlineEventDispatcher` delivers to every subscriber inside `publish`. It is
+the default, and the simplest correct design while every subscriber is an
+in-process counter — measured at 3.3 µs per publish with all three built-ins
+against a crawl iteration whose next step is a network fetch. It also buys a
+property tests and operators both lean on: when `publish` returns, every
+observer has seen the event, so a metric read immediately afterwards already
+includes it.
+
+`QueuedEventDispatcher` appends to a bounded deque and returns; one background
+task drains it in FIFO order. Publishing then costs 0.29 µs and a slow
+subscriber costs backlog rather than crawl time. The single-consumer design is
+deliberate: draining on a pool would be faster and would interleave events
+from one crawl iteration, and a stream whose order cannot be trusted is one
+every consumer must re-sort or mistrust.
+
+The drain task is created lazily, on the first publish made inside a running
+loop. A dispatcher is built at the composition root before any loop exists,
+and a component needing a separate `start()` would be either one more
+lifecycle step every entry point must remember or a queue that silently never
+drains when one forgets. Events published before any loop simply wait, and
+leave in order once one runs.
+
+### Overflow drops the newest
+
+An observability queue must never apply backpressure to the crawl it observes,
+so a full queue discards the incoming event rather than delaying the
+publisher — and counts every drop, because a stream with silent holes is worse
+than one with holes you can see.
+
+**Newest rather than oldest**, which is the opposite of what a cache would do.
+Subscribers have already been promised the oldest events in order; evicting
+from the front would rewrite a history the stream has partially delivered. The
+flight recorder inverts this and evicts from the front, correctly — a recorder
+exists to hold the *newest* history, and there its ring is the whole point.
+
+### Failure containment
+
+A subscriber's exception is counted, logged, and goes no further: not to the
+publisher, not to the other subscribers, not to the next event. The boundary
+is drawn around a **single** subscriber, for the same reason
+`CrawlerService._place` draws it around a single link — one broken observer
+must not cost the others their view.
+
+The first failure per subscriber logs with a full traceback at ERROR, because
+a raising subscriber is a bug. Repeats log at DEBUG, because a subscriber
+broken on *every* event would otherwise turn one bug into a log flood that
+buries the crawl's own records.
+
+That containment is what makes it safe to add a subscriber without auditing
+every publish site. It also means a subscriber cannot use an exception to
+influence the crawl, which is the point: events describe facts, and nothing
+about what happens next may depend on who heard.
+
+### Where `RobotsDenied` is published, and why it moved
+
+The robots policy decides; `CrawlerService` publishes. The fact the stream
+carries is not "the rules forbid this" but "this crawler therefore did not
+fetch it", and obedience is the application layer's act rather than the
+policy's. Keeping the policy free of publication also keeps it a pure
+question-answerer: a caller of `evaluate()` gets an answer and no side
+effects.
+
+Events constructed only inside infrastructure — `FetchStarted`,
+`TokenConsumed`, `RobotsRetrieved`, the rate events — remain log records.
+Publishing is an application-layer act this milestone, which is the
+conservative reading of "Application publishes events; Infrastructure
+dispatches them". Widening it needs no new seam: the same port, passed one
+layer further down.
+
+### Why in-process, and not a broker
+
+The events are facts about *this node*, their consumers run beside them, and a
+broker would add a network hop, a serialisation format, and an availability
+question to a path whose entire job is to never affect the crawl. A crawler
+that stopped making progress because its metrics topic was unreachable would
+have inverted the relationship this design exists to establish.
 
 ### Why the parser is a separate milestone
 
@@ -1575,10 +1774,16 @@ anything had ever verified that the heartbeats were arriving.
 makes the second possible, and the second is what a future detector's tests
 will be written against.
 
-The immediate consequence is visible in the vocabulary. There is a
-`NodeStatus.DEAD`, and a `liveness_timeout_seconds` in configuration, and
-neither is read by anything in this milestone. That is deliberate, and
-`test_the_liveness_timeout_is_configured_but_unused` asserts it.
+The immediate consequence was visible in the vocabulary: at the time this
+layer shipped there was a `NodeStatus.DEAD` and a `liveness_timeout_seconds`
+in configuration, and nothing read either. That was deliberate, and
+`test_the_liveness_timeout_is_configured_but_unused` asserted that the
+observation layer did not.
+
+It still does not. The detector that arrived with *Failure detection and
+ownership recovery* below is what consumes the timeout, one layer up and
+behind its own configuration section — which is exactly the seam this
+separation was drawn to leave.
 
 ### Why membership changes are not failures
 
@@ -1800,30 +2005,38 @@ the measurements above, ~30 µs at 100 nodes — so the monitor computes it on
 every observation and hands the same object to every consumer rather than
 having each recompute it.
 
-### How the next milestone consumes a snapshot
+### How the next milestone consumed a snapshot
 
-Failure detection does not need new plumbing. It needs a policy that reads
-the stream this layer already produces:
+Failure detection needed no new plumbing, only a policy over the stream this
+layer already produces. What it took, and what it added:
 
-| It already has | What detection adds |
+| This layer already had | What detection added |
 |---|---|
 | `MembershipSnapshot` per observation, immutable and timestamped | A rule over a *sequence* of them |
-| `MembershipDiff` per observation — added, removed, status changes | The judgement that a removal is a failure |
-| `age_of(node)` and `oldest_heartbeat` | Comparison against `liveness_timeout_seconds`, already in configuration and already unused |
-| `NodeStatus` with `SUSPECTED` and `DEAD` | The transition that assigns them |
-| `NodeDisappeared` as a fact | `NodeLeft` as a verdict, and `OwnershipChanged` as the consequence |
+| `MembershipDiff` per observation | Context for the log record; the detector's own history is what decides |
+| `age_of(node)` | The staleness test that makes presence necessary but not sufficient |
+| `liveness_timeout_seconds`, configured and unread | A wall-clock floor on eviction |
+| `NodeDisappeared` as a fact | `NodeSuspected` and `NodeUnavailable` as verdicts, and `OwnershipRebuilt` as the consequence |
 
-Concretely, a detector subscribes to observations rather than to the store.
-It reads `latest_diff` instead of comparing snapshots itself, keeps a short
-history of those diffs, applies its timeout to `age_of(node_id)`, promotes a
-node to `SUSPECTED` after one threshold and `DEAD` after another, and only
-then calls `OwnershipService.remove_node` —
-which already exists, and whose effect on the ring is already tested. The
-ring recomputes, ~1/N of domains move onto surviving nodes, and the existing
-consistent-hashing guarantees do the rest.
+Two things went differently from what was sketched here, and both are worth
+recording because the difference is the interesting part.
 
-Nothing in that requires changing the publisher, the monitor, the scheduler,
-or the snapshot. That is the point of drawing the line here.
+**The verdict got its own vocabulary.** The plan was to promote a node to
+`NodeStatus.SUSPECTED` and then `DEAD`. That turned out to conflate two
+opposite things: `NodeStatus` is what a node *declares about itself*, and a
+verdict is what an observer *concludes about it*. They needed separate
+types — see *Vocabulary* in the failure-detection section — so `FailureState`
+was added and `NodeStatus` left alone.
+
+**Nothing calls a "remove node" method.** The detector reaches a conclusion
+and stops; `OwnershipRebuilder` makes ring membership equal the set of nodes
+that should hold domains, which registers and unregisters as needed. Framing
+it as "rebuild to this membership" rather than "remove that node" is what
+makes recovery and rejoining the same operation, and gives the refusals
+somewhere to live.
+
+Nothing in either required changing the publisher, the monitor, the
+scheduler, or the snapshot. That is the point of drawing the line here.
 
 ### Measured cost
 
@@ -1846,6 +2059,730 @@ who is there.
 
 Through Redis each observation is a `SCAN` plus an `MGET`, so the round trip
 dominates and the arithmetic above is the floor rather than the cost.
+
+## Adaptive rate control
+
+Every domain now finds its own crawl rate. A site that answers promptly is
+crawled a little faster; a site that throttles, errors, or times out is
+backed off from at once. Nothing is configured per site, nothing is
+predicted, and the scheduler is not aware any of it is happening.
+
+```
+FetchResult / NetworkError
+        │
+        ▼
+RateFeedbackProcessor ── classify ──▶ RateFeedback
+        │                              (outcome + latency + status + Retry-After)
+        ├──────────────▶ PolitenessController.record_feedback()
+        │                        │
+        │                        ▼
+        │                AdaptiveRatePolicy  ── the RatePolicy port
+        │                        │
+        │                        ▼
+        │                  RateController    ── AIMD, per domain
+        │                        │
+        │                        ▼
+        │                  TokenBucket.set_refill_rate()
+        │
+        └── if Retry-After ─▶ PolitenessController.register_retry_after()
+```
+
+Three components, and the seams between them all existed already. The
+politeness controller's `record_feedback` had forwarded observations to a
+policy and re-synced the bucket since the politeness milestone; with the
+constant policy the answer never moved, and that was the only difference.
+
+| Component | Answers |
+|---|---|
+| `RateFeedbackProcessor` | What does this response say about the site? |
+| `RateController` | Given that, how fast should the site be crawled? |
+| `AdaptiveRatePolicy` | The `RatePolicy` port, over the controller |
+
+### Why AIMD
+
+The crawler cannot know what rate a site will accept. Sites do not publish
+it, it varies by time of day, and it depends on how much of the site's
+capacity everyone else is already using. The only way to find out is to try —
+which makes this a congestion control problem, and specifically the one TCP
+has: a shared resource of unknown, unannounced, changing capacity.
+
+What makes additive-increase/multiplicative-decrease the right answer is that
+the two ways of being wrong are not equally bad. Crawling too slowly costs
+the crawler time. Crawling too fast costs the *site* — and gets the crawler
+blocked, which costs it everything. So the scheme has to probe cautiously and
+retreat quickly, and that asymmetry is precisely what AIMD encodes.
+
+The alternatives fail in ways worth naming:
+
+| Scheme | What goes wrong |
+|---|---|
+| Fixed rate | Cannot be right for two sites at once. Set it for the weakest and every strong site is crawled at a fraction of what it would happily serve; set it for the strongest and the weak ones fall over. |
+| Multiplicative increase | Doubles past the limit before noticing. Every probe overshoots by up to 100%, and the overshoot lands on the site. |
+| Additive decrease | Sheds load more slowly than the site is being harmed by it. A failing site needs relief now, not in twenty requests' time. |
+| **AIMD** | Probes by a small step, retreats by a factor. Converges on a sawtooth just under the site's tolerance, where every excursion above it is one step tall and one observation long. |
+
+Measured against a simulated site that refuses above a known capacity, the
+asymmetry is visible directly: a crawler starting at four times a site's
+capacity is back under it within two responses, while climbing from a tenth
+of capacity back up to it takes eighty-five.
+
+### Why the increase needs a run of successes
+
+One success is not evidence that a rate is sustainable. A site under strain
+still answers *some* requests, so increasing on the first good response would
+have the rate climb straight back into the region that just caused a failure,
+fail again, halve again — a domain that oscillates rather than converging.
+
+So an increase requires `successes_before_increase` consecutive prompt
+successes, and any congestion signal clears the run. Recovery from a decrease
+therefore has to earn the full threshold again from scratch, which is what
+makes the climb back genuinely gradual instead of a snap-back that repeats
+the mistake immediately.
+
+The dial trades convergence speed against steadiness, and the trade is real
+in both directions — a threshold of one converges fastest and hunts most.
+
+### Latency is a brake, not a reverse gear
+
+A successful response that took a long time does not decrease the rate. It
+resets the success run.
+
+The distinction matters because response time is not a complaint. A site that
+is simply slow — small server, heavy pages, far away — has not objected to
+anything, and treating latency as congestion would peg it at the floor
+forever despite it never once refusing a request. But a site *slowing under
+load* is telling you something before it starts refusing, and probing harder
+is the wrong response to that. Declining to increase gets the caution without
+the false positive.
+
+A response with no latency measurement is not treated as slow. The absence of
+a measurement is not a bad one, and a transport that does not time its
+requests should not have every success silently refused credit.
+
+### A 404 is not a rate signal
+
+`CLIENT_ERROR` changes nothing at all, and — unlike a slow success — does not
+even interrupt the success run.
+
+A `404` is a site coping perfectly with a request for something that is not
+there. Counting it as failure would have a crawl of a site with many dead
+links throttle itself for no reason; counting it as success would let a wall
+of 404s argue for crawling harder. It is not evidence about capacity in
+either direction, so it is not treated as any. The same reasoning covers the
+crawler's *own* limits: a body over the size cap and a redirect chain over
+the hop limit are both failures, and neither is the site's fault, so both
+classify as `CLIENT_ERROR` rather than as congestion.
+
+### Why every domain has independent state
+
+A rate is a fact about one site's infrastructure — its capacity, its rate
+limiter, how much of it is already spoken for. None of that transfers to
+another site, so nothing here is shared or aggregated. State is keyed by
+domain, and the only shared values are the configured bounds, which are
+policy rather than observation.
+
+Sharing would be wrong in both directions at once: the strong site throttled
+to protect the weak one, the weak site hammered because the strong one coped.
+But the worse problem is that sharing would make sites *interact*. A `503`
+storm on one domain would slow the crawl of every other domain, turning one
+site's bad afternoon into a cluster-wide slowdown whose cause is invisible
+from any of the affected domains. Independent state means a domain in trouble
+is a domain in trouble, and nothing else changes.
+
+Each domain records what the brief calls its complete state: current rate,
+burst capacity, last adjustment, consecutive successes, consecutive failures.
+Two of those are worth explaining.
+
+**Burst capacity is recorded but never adapted.** Capacity says how bursty
+enforcement is willing to be, which is a property of the mechanism rather
+than of what the site tolerates — the same reasoning that kept it out of the
+`RatePolicy` port in the first place. Adapting it as well would put two dials
+on one signal, chasing each other. It appears on the state so that one object
+describes the domain completely, and `test_burst_capacity_is_not_adapted`
+pins it across successes, throttles, and timeouts alike.
+
+**Consecutive failures are reported, not acted on.** The decrease happens on
+the *first* congestion signal, not the *n*th. The count measures how long a
+site has been unhappy, which is what says whether backing off is working —
+a rising count while the rate falls means it is not.
+
+### How Retry-After interacts with AIMD
+
+A site sending `Retry-After` has answered two different questions at once,
+and both are honoured through different mechanisms.
+
+| Question | Answered by | Enforced by |
+|---|---|---|
+| May this domain be contacted before instant *T*? | The header's deadline | `PolitenessController`, outranking any number of tokens |
+| How fast should it be crawled once it may be? | A multiplicative decrease | The token bucket's refill rate |
+
+Doing only one is worse than it looks. Honouring the deadline alone would
+have the crawler wait exactly as long as asked and then resume at the very
+rate that provoked the request — polite once, then straight back to the
+behaviour the site objected to, which is how a crawler gets itself blocked
+while believing it is behaving. Decreasing alone would ignore a site that
+stated its terms in words rather than leaving them to be inferred.
+
+So `RateFeedbackProcessor` makes both calls for one header, and that is
+exactly why the `RateFeedbackSink` port has two methods rather than one. The
+`RateController` does not enforce the deadline — it records what was seen so
+the domain's state is complete, and `test_enforcement_is_left_to_the_politeness_gate`
+asserts against the source that it holds no enforcement path. Two enforcers
+of one deadline would be two answers to "may this domain be contacted".
+
+A `Retry-After` decreases the rate **whatever the status it arrived with**,
+including a `200`. The header is the instruction; the status is not the whole
+story.
+
+Two parsing decisions follow from the same principle. The header comes in two
+forms — a delay in seconds and an HTTP-date — and both are supported, because
+supporting only the first would silently ignore every site that chose the
+second. And a header the crawler *cannot* parse is treated as absent rather
+than as zero: a malformed value says nothing, and reading it as "retry
+immediately" would turn a site's attempt to slow the crawler down into
+permission to continue at full speed.
+
+### Why the scheduler remains unaware
+
+`SchedulerService` gained nothing, lost nothing, and names nothing from this
+milestone. Neither did `LocalFrontier`. The politeness controller changed not
+one line. That is not a happy accident — it is what the ports were put there
+for, and it is asserted rather than assumed:
+`test_the_scheduler_names_no_rate_machinery` scans the scheduler's source for
+`RatePolicy`, `RateController`, `RateFeedback`, `current_rate`, and
+`update_rate`, and fails if any appears.
+
+The layering that makes it work was drawn two milestones earlier:
+
+```
+SchedulerService     which URL next?          knows: Frontier, DispatchGate
+      │
+PolitenessController may it go now?           knows: RatePolicy, TokenBucket
+      │
+RatePolicy (port)    how fast, in principle?  knows: nothing
+      │
+RateController       AIMD                     knows: observations
+```
+
+Each layer knows only the one beneath it, and each boundary is a question
+rather than a type. The scheduler asks *which URL deserves to go next* and
+would answer identically if rates were constant, adaptive, or read from a
+file. The politeness controller asks *how fast* through a Protocol and
+receives a number; whether that number was configured or learned is not
+expressible in the answer.
+
+This is also why the switch itself is one line at the composition root, and
+why `CRAWLER_RATE_ADAPTIVE=false` reverts to the constant policy with no
+other change anywhere. The two modes differ in which object is constructed
+and in nothing else.
+
+**`AdaptiveRatePolicy` is deliberately thin.** It contains no arithmetic —
+`test_it_holds_no_arithmetic_of_its_own` checks the source for `increase_step`
+and `decrease_multiplier` and requires their absence. The port is two methods
+with fixed signatures; the controller is a state machine with bounds,
+counters, snapshots, and an operational reset. Fusing them would mean either
+widening the port every time the controller grew a capability, or hiding a
+capability behind a port with no room for it.
+
+### Why the fetcher was not touched
+
+The processor reads what the fetcher already returns. `FetchResult` carries
+the status, the headers, and `elapsed_seconds` — everything classification
+needs — because the fetching milestone recorded what actually arrived rather
+than what it thought a caller would want.
+
+Putting classification in the fetcher would have been the obvious shortcut
+and is wrong twice. It would make fetching depend on a congestion controller,
+so a fetcher could no longer be tested against a local server without one.
+And it would put the mapping from status to meaning in the component least
+able to change it: `test_the_fetcher_is_untouched_by_any_of_this` scans the
+fetcher's source and requires that `RateFeedback`, `RateOutcome`,
+`RateController`, and `record_feedback` all be absent from it.
+
+The mapping therefore lives in exactly one place, and the controller never
+sees a status code at all — `test_the_controller_never_reads_a_status_code`
+asserts that too. One classifier means no second, subtly different one can
+appear the first time something else wants to know whether a site is
+struggling.
+
+### What is deliberately not implemented
+
+No prediction, no model, no smoothing, no moving average, no attempt to guess
+where a site's limit is from the shape of past responses. Every decision is a
+function of the current rate and the observation just received, and
+`test_the_next_rate_is_a_function_of_the_current_one` demonstrates it: two
+controllers holding the same rate answer identically, whatever different
+histories brought them there.
+
+That is a real constraint and it is chosen. A scheme whose behaviour cannot
+be read off a table is a scheme nobody can predict at 3am, and prediction
+buys convergence speed at the cost of being inexplicable when it converges
+somewhere wrong. The whole of the decision is one table in
+`RateController.record`.
+
+### Bounds, and why both ends are hard limits
+
+`minimum_requests_per_second` exists because a site that refuses everything
+would otherwise drive its rate towards zero, and the domain would stop being
+crawled with nothing reporting that it had. A rate of zero is a block, not a
+rate. When a domain is pinned at the floor and *still* refusing, the log
+record says so with `at_minimum` — that combination is the one worth paging
+on, because the crawler has retreated as far as it is permitted to and no
+amount of further backing off will help.
+
+`maximum_requests_per_second` exists because politeness is a promise about
+the worst case. A site that happens to be fast has not consented to be
+crawled arbitrarily hard, and a crawler that treated "it hasn't complained
+yet" as permission would be discovering the limit by finding it.
+
+`test_the_rate_never_leaves_the_configured_range` drives 500 adversarial
+observations — successes, throttles, timeouts, server errors, client errors
+in rotation — and asserts the bound after every single one, rather than
+checking the endpoints.
+
+### Measured behaviour
+
+Simulated sites with a known capacity, so there is a right answer to compare
+against. A fixed-rate crawler at the shipped default runs against the same
+sites, because "AIMD converged" means little without "and the alternative did
+not".
+
+| Site capacity | Started at | Responses to converge | Settled rate |
+|---|---|---|---|
+| 0.5 rps | 1.0 | 1 | 0.41 (83%) |
+| 2.0 rps | 1.0 | 40 | 1.46 (73%) |
+| 6.0 rps | 1.0 | 220 | 4.55 (76%) |
+| 2.0 rps | 0.1 | 85 | 1.45 (73%) |
+| 2.0 rps | 8.0 | 2 | 1.46 (73%) |
+
+Converging from above takes two responses and from below takes eighty-five,
+which is the asymmetry doing exactly what it is for. The settled rate sits at
+roughly three-quarters of capacity rather than at it, because a converged
+AIMD rate is a sawtooth: it climbs a step, overshoots, halves, and climbs
+again. The mean of that tooth is what the site experiences.
+
+| Site capacity | Adaptive served | Fixed-rate (1.0 rps) served |
+|---|---|---|
+| 0.5 rps | 562 / 600 (94%) | **0 / 600 (0%)** |
+| 2.0 rps | 589 / 600 (98%) | 600 / 600 (100%) |
+| 6.0 rps | 597 / 600 (99%) | 600 / 600 (100%) |
+
+The first row is the case that matters: a fixed rate above a site's capacity
+does not achieve that rate, it achieves nothing at all, and every request is
+spent on a refusal. The last row is the mirror image — the fixed crawler is
+perfectly polite and gets a sixth of the throughput available.
+
+| Site capacity | Refused, first 20 | Refused, last 100 | Whole run vs fixed (4.0 rps) |
+|---|---|---|---|
+| 0.5 rps | 20% | 6% | 40 vs 600 — **93% fewer** |
+| 2.0 rps | 10% | 2% | 13 vs 600 — **98% fewer** |
+
+| Site capacity | Adaptive mean latency | Fixed-rate (4.0 rps) |
+|---|---|---|
+| 0.5 rps | 0.155 s | 1.200 s — 87% slower |
+| 2.0 rps | 0.104 s | 1.200 s — 91% slower |
+
+Latency falls as a consequence rather than as a target: an overloaded server
+is a slow one, so a crawler that stops overloading it gets faster responses
+without ever having latency as a goal.
+
+### Measured cost
+
+The control loop itself is negligible, which is the property that lets it run
+on every response without anyone thinking about it:
+
+| | Result |
+|---|---|
+| One observation, including AIMD | 0.46 µs — ~2.2M/s |
+| Rate lookup on the hot path | 0.12 µs — ~8.7M/s |
+| First observation for a new domain | 0.74 µs at 10k domains, 0.83 µs at 100k |
+
+The lookup figure is the one that governs, since the crawler asks "how fast
+may this domain go" on the way to every request. It is a dictionary read with
+a fallback, and it **creates no state** — a domain the crawler has merely
+considered costs nothing, and only a domain something has actually been
+learned about occupies memory. `test_reading_a_rate_creates_no_state` drives
+a thousand lookups and asserts nothing was tracked.
+
+## Failure detection and ownership recovery
+
+The cluster can now act on what it observes. A node that stops publishing is
+first suspected, then — if it stays silent — concluded unavailable, at which
+point the ring is rebuilt without it and its domains move to the nodes that
+remain. When it comes back, the ring is rebuilt again and they move back.
+
+```
+MembershipMonitor.observe()          who was there          ← milestone 10
+          │
+          ▼
+FailureDetector.evaluate()           what that means        ← policy
+          │  FailureReport
+          ▼
+OwnershipRebuilder.rebuild()         membership changes
+          │
+          ▼
+   ConsistentHashRing                ownership follows
+          │
+          ▼
+   RoutingService                    routes differently, untouched
+```
+
+`RecoveryCoordinator` runs those three steps in order and does nothing else.
+The fourth is not a step at all — the router resolves through the same ring
+object the rebuilder mutates, so a rebuild changes routing decisions the
+moment it completes, with nothing notified and nothing invalidated.
+
+### Why ownership is recomputed instead of migrated
+
+The obvious design hands each of the failed node's domains to a new owner:
+work out who should take it, tell them, confirm, record the move. Nothing
+here does any of that. Membership changes, every node recomputes the same
+ring from it, and ownership follows as arithmetic.
+
+The difference is not a matter of taste.
+
+**A migration protocol needs agreement, and agreement is the expensive
+thing.** Moving a domain from A to B means both must concur on when it
+moved. If they do not, the domain is briefly owned by both — two nodes
+crawling one site, at twice the request rate its politeness settings allow —
+or by neither, and it stops being crawled with nothing reporting that it
+has. Making two machines agree on the ordering of an event across a network
+that drops messages is consensus. That is a large dependency to take on, and
+it would be taken on to solve a problem that recomputation does not have.
+
+**Recomputation has no intermediate state to be caught in.** A rebuild is a
+set of local ring mutations. A node either holds the old membership or the
+new one, and both are complete, self-consistent rings that answer every
+domain in the keyspace. There is no half-migrated domain, because there is
+no migration — and so no reconciliation, no rollback, and no repair tool.
+
+**Divergence is self-healing rather than corrupting.** Two nodes that
+briefly disagree about membership compute different owners for a slice of
+the keyspace. The forwarding layer already handles exactly this: an envelope
+addressed to a node that believes it belongs elsewhere is answered `409`,
+permanently, and the next observation converges them. Disagreement costs a
+rejected envelope. Under a migration protocol the same disagreement would
+leave two ownership *records* that something has to reconcile.
+
+**And consistent hashing makes the recomputation small.** That is what makes
+"just rebuild it" a reasonable answer rather than a brutal one — see below.
+
+The consequence worth stating plainly: **no component in this milestone
+moves a domain.** `test_nothing_in_the_rebuilder_migrates_anything` asserts
+it against the source rather than trusting it, scanning for `migrate`,
+`transfer`, `handoff`, `lease`, and `acquire`.
+
+### How consistent hashing bounds the damage
+
+Rebuilding sounds expensive because it sounds like reassigning everything.
+It is not, and the reason is the property milestone 3 was built for: removing
+one node from a cluster of *N* moves about `1/N` of domains, and moves them
+**only onto surviving nodes** — never between two nodes that both stayed.
+
+Measured over 20,000 domains:
+
+| Cluster | Removed | Domains moved | Ideal `1/N` |
+|---|---|---|---|
+| 100 nodes | 1 | 0.91% | 1.00% |
+| 1,000 nodes | 1 | 0.10% | 0.10% |
+
+So a node failing in a 100-node cluster disturbs about one domain in a
+hundred, and the other ninety-nine are still owned by whoever owned them
+before — their frontiers, politeness state, and in-flight work all
+untouched. A node returning moves the same slice back, and the assignment is
+byte-identical to the one before it left, because the ring is a pure function
+of membership. `test_a_returning_node_takes_its_share_back` asserts that
+round trip exactly.
+
+This is also why recovery does not need to be careful. Under modulo hashing
+the same event would remap ~99% of domains and the cluster would spend the
+next hour re-fetching pages it already had; a rebuild would be something to
+avoid rather than something to do on every observation.
+
+### Why failure detection is probabilistic
+
+Nothing in this milestone can establish that a node has failed, and the
+vocabulary is chosen so that nothing claims to. A node missing from an
+observation may be dead, restarting, paused by a long garbage collection,
+partitioned away from *this observer*, or entirely healthy behind a
+coordination store that timed out.
+
+Those are not merely hard to tell apart; in an asynchronous network they are
+formally indistinguishable, which is the result the whole family of consensus
+protocols exists to work around. This design does not work around it. It
+accepts that every verdict is a bet, and spends its configuration on making
+the bet cheap to be wrong about:
+
+- several observations must agree before anything is *said*;
+- a further run must agree before anything is *done*;
+- wall-clock time must have passed as well, so the answer does not depend on
+  how often the cluster happens to look;
+- and every conclusion reverses the instant the node is seen again.
+
+Hence `UNAVAILABLE` rather than `DEAD`. The claim the state makes is "this
+observer cannot see the node and has stopped waiting" — a statement about
+the observer's view as much as about the node. The log record says so
+explicitly, in an `interpretation` field, the same way `NodeDisappeared`
+does.
+
+### Why suspected and unavailable are separate
+
+The two states exist because a brief absence and a real failure look
+identical when they begin, and only one of them should cost anything.
+
+| | `SUSPECTED` | `UNAVAILABLE` |
+|---|---|---|
+| Means | Absent from enough observations to report | Absent long enough to stop waiting |
+| Reversible | Yes, and expected to be | Yes, and expected to be |
+| Costs anything | No, by default | The node leaves the ring |
+| Log level | WARNING | WARNING, with an explicit non-verdict note |
+| Produced by a healthy cluster | Routinely — every deploy | No |
+
+A rolling deploy, a GC pause, a slow store read, a node being restarted:
+every one of these produces `SUSPECTED` on a cluster that is working
+perfectly. If suspicion moved domains, a cluster would spend its time
+reassigning work every time anything restarted — twice per event, once away
+and once back — and each reassignment invalidates the politeness state and
+in-memory frontier of two nodes.
+
+So the interval between the two thresholds is deliberate slack: a window in
+which the cluster has *noticed* and has not yet *acted*, sized so the
+ordinary causes pass through it untouched. `unavailable_threshold` must
+exceed `suspect_threshold`, and the configuration is rejected otherwise —
+the `HEALTHY → UNAVAILABLE` shortcut is unreachable rather than merely
+unused, and `test_a_healthy_node_is_never_concluded_unavailable_in_one_step`
+asserts it exhaustively over every absence count the policy can be handed.
+
+Whether suspected nodes keep their domains is the one configurable part
+(`CRAWLER_FAILURE_KEEP_SUSPECTED_IN_RING`, default `true`), and the trade is
+real in both directions:
+
+| | Keeping them (default) | Dropping them |
+|---|---|---|
+| A transient blip | Nothing moves | ~`1/N` of domains move twice |
+| A real failure | Domains idle until the second threshold | Domains move sooner |
+| What is lost | Time — work is delayed, never dropped | Nothing, if suspicion is usually right |
+
+Keeping them is the default because the cost is bounded and the alternative
+is not: on any network where suspicion is often wrong, dropping trades a
+bounded delay for unbounded thrash. Nothing is ever *lost* by waiting — the
+frontier entries for those domains stay where they are, and the URLs are
+neither dropped nor duplicated.
+
+### The state machine
+
+```
+                    observed
+   (unseen) ─────────────────────▶ HEALTHY ◀───────────┐
+       │                            │  ▲               │
+       │ missing ≥ suspect          │  │ observed      │ observed
+       │                 missing ≥  │  │               │
+       ▼                  suspect   ▼  │               │
+   SUSPECTED ◀──────────────────────┘  │           RECOVERED
+       │  ▲                            │               ▲
+       │  │ observed ─────────────────────────────────▶│
+       │  │                                            │
+       │ missing ≥ unavailable                         │
+       │ AND silent ≥ liveness timeout                 │
+       ▼                                               │
+  UNAVAILABLE ───────────── observed ──────────────────┘
+```
+
+Every edge is one branch of `FailurePolicy.next_state`, which is a pure
+function of `(current state, present, missed observations, seconds silent)`
+— no history, no per-node storage, no notion of a cluster. That is what lets
+the transition table be tested *as a table*, one parametrised case per
+documented row, with no snapshots to build and no timeline to simulate.
+
+Three properties the shape guarantees:
+
+**No node is evicted in one step.** The only edge into `UNAVAILABLE` starts
+at `SUSPECTED`.
+
+**Recovery is unconditional.** Every "observed" edge leads somewhere healthy,
+however long the node was gone. The evidence that a node is publishing again
+is direct; the evidence that it had failed was always circumstantial, so it
+would be strange for the weaker evidence to outrank the stronger.
+
+**`RECOVERED` is a waypoint, not a destination.** It lasts exactly one
+observation and then becomes `HEALTHY`. That is what makes "this node just
+came back" something that happens once, rather than a condition somebody has
+to remember to clear.
+
+### Two clocks, and why both are needed
+
+A node is missing from an observation if it is absent *or* if its heartbeat
+is stale. Presence in the snapshot is necessary and not sufficient, because
+the store's TTL is normally generous relative to the publishing interval: a
+key can be unexpired while what it holds was written long enough ago that
+the node has plainly stopped. Reading key existence alone would wait out the
+TTL before noticing, which is a delay nobody chose and nobody can tune. That
+is `CRAWLER_FAILURE_HEARTBEAT_TIMEOUT_SECONDS`.
+
+Eviction then needs both an observation count and elapsed wall time
+(`CRAWLER_HEARTBEAT_LIVENESS_TIMEOUT_SECONDS` — configured by milestone 10
+and reserved for exactly this). Counting observations alone would make the
+cluster's patience a function of how often it happens to look: shortening the
+monitor interval from ten seconds to one, a change nobody would think of as a
+policy change, would cut every timeout by ten. The floor keeps "how long we
+wait for a peer" expressed in seconds, which is the unit it is actually
+argued about in. On the shipped defaults it never binds — four observations
+ten seconds apart is forty seconds against a fifteen-second timeout — and it
+exists for the deployments where the interval has been tuned down.
+
+Absence is measured from the node's last *published* heartbeat rather than
+from when this detector first noticed it missing, so a detector that starts
+up mid-outage does not restart the clock on an absence already in progress.
+
+### The two refusals
+
+A rebuild is the one operation here that can take a working cluster out of
+service, so it declines in two situations.
+
+**The local node is never removed.** A node knows it is running; that is the
+single liveness fact it does not have to infer. Letting a node evict itself
+because its own store read came back short would take a healthy node out of
+service on the strength of the least reliable evidence available.
+
+**An empty conclusion is not a conclusion that everyone is gone.** Before the
+first observation, and again if a total store outage leaves every peer
+concluded unavailable, the participating set is empty. Acting on it would
+strip the ring down to this node alone — and on a symmetric partition *every*
+node would do the same simultaneously, each claiming the entire keyspace.
+That is the split-brain this design otherwise cannot produce, and it would be
+produced by the recovery mechanism itself. So the rebuild declines, logs at
+WARNING, and leaves the previous ring answering.
+
+The trade-off is stated rather than hidden: if every peer really has died,
+this node waits instead of taking over. "All my peers are gone" and "I cannot
+see my peers" are the same observation, and the second is far more common.
+`RingRebuildResult.skipped_reason` records the refusal, because "the ring was
+left alone deliberately" and "the rebuild ran and found nothing to do" are
+identical in every other field.
+
+### What a rebuild reports, and the one number that does not exist
+
+`OwnershipRebuilt` carries the nodes added and removed, the resulting cluster
+size, the duration, and how many domains changed hands. That last figure
+needs a caveat built into the model rather than left to a reader:
+**ownership is a pure function over an unbounded keyspace, so "how many
+domains moved" has no answer** until someone names the domains they care
+about.
+
+So `rebuild()` takes the domains to measure over, and the result reports
+`domains_examined` alongside `domains_reassigned`. Zero reassigned out of
+zero examined means "nobody asked"; zero out of a thousand means "nothing
+moved". Those are very different findings and a single number would conflate
+them. The composition root supplies no domains by default, because this
+milestone has no registry of the domains a node holds work for — the frontier
+is keyed by URL — and inventing an enumeration of it in the composition root
+would put crawl knowledge where it does not belong. A deployment with such a
+registry passes `recovery_domains` and gets exact counts.
+
+### Why the coordinator drives observation
+
+`RecoveryCoordinator.run_once` calls `MembershipMonitor.observe()` itself
+rather than reading `monitor.latest`, and the composition root runs *it* on
+the membership loop in place of running the monitor directly.
+
+A detector counting consecutive observations needs each observation counted
+exactly once. A recovery loop that polled the latest snapshot on its own
+schedule would, if it ran faster than observation, count one observation
+several times and reach every verdict early; if slower, it would miss
+observations and reach them late. Owning the call is what makes "consecutive
+observations" mean what it says. Running both loops would observe twice per
+interval and halve the configured patience.
+
+With detection disabled the coordinator still observes and still records its
+conclusions — it simply never rebuilds. So the wiring is the same either way,
+and `CRAWLER_FAILURE_DETECTION_ENABLED=false` leaves the observation
+behaviour of milestone 10 exactly as it was. That is the order a cautious
+deployment brings a cluster up in: watch the detector's conclusions for a
+while before letting them change the ring.
+
+### Vocabulary: what a node says versus what an observer concludes
+
+`NodeStatus` and `FailureState` look similar and answer opposite questions.
+
+| | `NodeStatus` | `FailureState` |
+|---|---|---|
+| Who says it | The node, about itself, inside its heartbeat | An observer, about the node |
+| Available when the node is silent | No — a silent node declares nothing | Yes; that is the whole point |
+| Values | `ACTIVE`, `SUSPECTED`, `DEAD` | `HEALTHY`, `SUSPECTED`, `UNAVAILABLE`, `RECOVERED` |
+
+Merging them would let a node talk itself out of being unavailable, and would
+make a verdict indistinguishable from a self-report in a log line. Keeping
+them apart is also what lets a node declare `SUSPECTED` about itself —
+draining ahead of a planned shutdown — while every observer still holds it
+`HEALTHY`, which is exactly the truth in that moment. A node's declaration
+never moves the verdict; `test_a_self_declared_status_does_not_move_the_verdict`
+pins it.
+
+### Testing without a timeline
+
+Every clock is injected and every observation is driven by the test that
+wants it. A node "goes quiet" by having its heartbeat removed from a shared
+store, not by anyone waiting out a TTL; a node is suspected after three
+observations because the test drove three observations. **There is no timing
+assertion anywhere in `tests/test_failure_detection.py`, because there is no
+timing.**
+
+Multi-node behaviour runs against real stacks — ring, resolver, ownership
+service, router, publisher, monitor, detector, rebuilder, coordinator —
+assembled as the composition root assembles them, several of them over one
+store. Partitions are simulated by hiding a set of nodes from *readers*
+while leaving what they publish untouched, which is the shape of a real
+partition and not the shape of a failure: the hidden nodes go on publishing
+perfectly, and only one side's view is affected.
+
+The properties asserted across a live cluster are the ones that would matter
+in production: nodes converge on the same ring, every domain has exactly one
+owner cluster-wide, no domain is orphaned after a removal, a returning node
+rejoins and takes its share back, a brief absence never disturbs the ring, a
+failed store read concludes nothing and changes nothing, and an isolated node
+refuses to strip its own ring.
+
+### Measured cost
+
+Single machine, no store, since recovery deliberately takes no round trip.
+The default ring is 128 virtual nodes per physical node.
+
+| | 100 nodes | 1,000 nodes |
+|---|---|---|
+| Detect (one `evaluate`) | 308 µs | 3.11 ms |
+| Ring rebuild, *v*=32 | 334 µs | 3.59 ms |
+| Ring rebuild, *v*=128 (default) | 1.19 ms | 16.3 ms |
+| Ring rebuild, *v*=512 | 7.14 ms | 111 ms |
+| Resolve one domain | 2.45 µs | 3.22 µs |
+| Recovery cycle, steady state | 0.54 ms | 5.15 ms |
+| Recovery cycle, the eviction (4 cycles) | 4.60 ms | 109 ms |
+| Domains moved when one node leaves | 0.91% | 0.10% |
+
+The steady-state figure is the one that governs, because it is what a healthy
+cluster pays on every observation forever: a 1,000-node cluster observed every
+ten seconds spends about 0.05% of one core knowing who is there and agreeing
+that the ring is correct. Eviction costs roughly twenty times a quiet cycle
+and happens once per failure.
+
+Ring rebuild is `O(N·V)` — removal filters and re-sorts the whole sorted list
+— which is why the virtual-node sweep is reported. Raising the replica count
+buys a smoother distribution and is paid for here, at 1,000 nodes: 16 ms at
+the default against 111 ms at four times the replicas.
+
+Two costs were found by writing this benchmark and are worth recording,
+because both looked negligible in review and were not:
+
+- Reading ring membership through `ring_snapshot()` materialises every
+  *virtual* node — 128,000 objects for a 1,000-node ring — and a rebuild
+  reads membership twice per observation. `OwnershipService.members()` exists
+  to be the cheap door; the snapshot remains the diagnostic one.
+- `set(current)` written inside the comprehension that scans `target` is
+  rebuilt per element, making the *unchanged* case quadratic in cluster size.
+  That alone was 190 ms of the original 195 ms steady-state cycle at 1,000
+  nodes.
+
+Both are pinned by source guards in `TestSourceGuards`, since neither is
+visible in the behaviour and both would pass every functional test.
 
 ## The Redis coordination layer
 
@@ -2021,6 +2958,395 @@ a message broker. A dispatcher arrives in a later milestone; defining the
 event vocabulary first lets services publish facts without caring who
 listens.
 
+## Crawl loop orchestration
+
+Every component of `dispatch → fetch → parse → dedup → route` was built,
+tested, and wired before this milestone existed. What was missing was the
+thing that calls them in order — and the whole design problem was making that
+thing *small*, because an orchestrator is exactly where a codebase
+accumulates the logic that has nowhere else to go.
+
+### One iteration, and no loop
+
+`CrawlerService.crawl_once()` runs a single turn and returns what happened.
+It does not sleep, does not loop, owns no timer, and starts no task; the
+module does not import `asyncio` at all, and an AST test fails the build if
+any of that changes.
+
+That split is the same one `HeartbeatPublisher` and `HeartbeatScheduler` make,
+for the same reason: business logic that sleeps can only be tested by waiting.
+The evidence it works is that all 73 tests covering this milestone run on a
+synthetic timeline with no timing assertions, including the ones that measure
+what the loop waits for.
+
+The service performs no crawl computation either. Normalisation belongs to the
+normaliser (reached through the deduplication service and the router, both of
+which do it on the way in), duplicate detection to the filter, ownership to
+the resolver, ordering to the scheduler, rate to the policy. A rule about
+crawling appearing in this file would be a rule in the wrong file, and the
+guards check for that too.
+
+### Concurrency is the pool, and only the pool
+
+`CrawlLoop` holds `CRAWLER_MAX_CONCURRENT_FETCHES` workers, each running one
+iteration at a time, so at most that many are ever in flight. There is
+deliberately **no semaphore** beside it. A semaphore would guard precisely the
+invariant the pool size already guarantees, and two mechanisms enforcing one
+limit is how they come to disagree — the same argument that keeps ownership
+derived from the ring rather than also stored.
+
+### Stopping happens in two stages, because draining needs both
+
+An orderly stop wants *no new work started* well before it wants *work
+abandoned*. So `request_stop()` sets an event and workers finish the pages
+they are on; the drain phase then closes the inbound endpoint and waits, with
+its own bounded timeout, for those to complete; `aclose()` cancels whatever is
+left. Collapsing the two would cancel exactly the work the drain phase exists
+to preserve, and would make the drain timeout meaningless because there would
+never be anything left to drain.
+
+### Failure containment is per stage, and per link
+
+| What fails | Contained how | Why there |
+|---|---|---|
+| Fetch | Rate controller told; outcome returned | A host that times out is evidence about that host whether or not a body ever arrives |
+| Parse | Outcome returned; controller **not** told | The server served the request perfectly well. Reporting a decoding bug as congestion would throttle a healthy site over the crawler's own fault |
+| Deduplication | Reported as a *routing* failure | The page was crawled. Only its discoveries were lost, and calling that a failed crawl would make a store blip look like a site that stopped responding |
+| One link | Boundary drawn round a single placement | One link to a domain whose owner has no configured address must not cost the other forty-nine on the page |
+
+A failed URL **is requeued**, if the retry policy says so — a budget, a
+backoff, and an attempt count, none of them computed here. See
+[Retry of failed fetches](#retry-of-failed-fetches). What has not changed is
+the containment: a failed retry submission is caught in the same place, on the
+same principle, because the page this iteration was working on is already lost
+and taking the crawl down over the retry would turn a bounded failure into an
+unbounded one.
+
+### Two orderings that are not arbitrary
+
+**The depth limit is applied before deduplication.** Recording a URL as seen
+and then discarding it for depth would bar it permanently: the same page
+discovered later by a shorter path — the normal case, since the web is not a
+tree — would come back "already seen" and never be crawled. Filtering first
+costs one comparison per page and keeps the filter a record of what the
+crawler actually took on.
+
+**Seeds are recorded in the filter but not filtered by it.** Not filtered,
+because a seed is an operator instruction to start here and dropping one
+because an earlier run recorded it would make a restarted crawl silently do
+nothing — indistinguishable, from outside, from a crawler that failed to
+start. Recorded, because the seed is a page like any other and the site links
+back to it; leaving it unrecorded makes it the one URL in the crawl that
+nothing recognises, so the first page linking home queues it a second time.
+The integration tests caught that second half, which is what integration tests
+are for.
+
+Seeds enter through `RoutingService` like every other URL, which is what makes
+it safe to give every node in a cluster the same seed list: each is queued by
+whichever node owns it and handed over by the rest.
+
+### Measured cost
+
+Orchestration only — the fetcher and parser are instant, so nothing here is
+network:
+
+| | Result |
+|---|---|
+| One iteration, 10-link page | 240 µs — 24 µs per link |
+| Whole crawl, seed to empty frontier | ~1,280 pages/s, ~12,800 links/s |
+| Scaling | Flat from 200 to 2,000 pages |
+| 1 / 4 / 16 workers | 1,230 / 1,096 / 1,210 pages/s |
+
+The last row is the one worth reading carefully. With no I/O to overlap, extra
+workers cannot increase throughput; what it shows is that they do not *cost*
+anything either, which is the property a pool sized for a real network needs.
+
+## Frontier durability
+
+The frontier was in memory from milestone 4 to milestone 14, and every
+document said so plainly: a restart discarded queued work, and the shutdown
+report counted what it dropped. This milestone changes that and nothing else.
+
+### The queue is not the storage
+
+`DurableFrontier` implements the `Frontier` port and holds a `LocalFrontier`.
+Every ordering question — which entry dispatches next, how ageing promotes a
+waiting `LOW` URL, whether the queue is full — is delegated to it. Every
+change to *what is queued* is separately written to a SQLite journal.
+
+The obvious alternative is a priority queue implemented in SQL, and it is
+worse in three separate ways. The ageing formula would exist twice, once in
+Python and once in an `ORDER BY`, and the first change to either would make a
+restarted crawler dispatch differently from a running one. `peek_candidates`
+runs on every dispatch and would become a database round trip. And the
+carefully bounded O(limit) k-way merge across three deques would become a
+sort over the whole queue.
+
+Delegation gives one ordering, no I/O on the read path, and a journal that only
+has to remember *what* is queued and *in what order it arrived*.
+
+### Why SQLite
+
+It is in the standard library, so durability adds no dependency; it is ACID,
+so an interrupted write leaves no half-row; WAL means a reader never blocks
+the writer; and the file is readable by any `sqlite3` on the machine, which
+matters at three in the morning when the crawler is not running. LMDB and
+RocksDB are faster and each would add a build dependency for a workload that
+is one small row per URL.
+
+The store is **synchronous on purpose**. Running it on a worker thread to keep
+the event loop free would introduce a suspension point between
+`peek_candidates` and `take`, and the scheduler's inspect-to-consume window —
+the property that lets a politeness check hold a rate-limited URL in the queue
+rather than putting it back — depends on there being none. A commit at
+`synchronous=NORMAL` is a buffered append measured at 86 µs, which is an order
+of magnitude below the per-page cost of the crawl it is journalling.
+
+### Which way to be wrong
+
+Writes go to the journal **before** memory, and compensate if memory refuses.
+The direction is the whole argument: a journal briefly ahead of memory can at
+worst restore a URL that was never really queued, costing one fetch, while a
+journal briefly behind loses one that was — and deduplication guarantees
+nothing will ever reintroduce it. One failure is invisible, the other is
+permanent, so the ordering makes only the invisible one possible.
+
+`clear()` inverts that, for the same reason: memory first, because a journal
+holding more than memory does is again the safe direction.
+
+### The two-table problem
+
+A URL handed to a worker is in neither state a single table can express. So
+`pending` holds work waiting and `in_flight` holds work dispatched, and `take`
+moves a row between them in one transaction — no crash can observe it in both
+or in neither.
+
+What is missing is a completion signal. The crawl loop has no such call, and
+adding one would be orchestration leaking into storage: the frontier would
+have to be told when a fetch finished, which is a fact about crawling, not
+about queueing. So `in_flight` is **bounded** instead, keeping the most recent
+`in_flight_retention` rows and forgetting older ones, which are certainly
+finished.
+
+A crash therefore restores every genuinely in-flight URL plus a bounded number
+of already-crawled ones, which are fetched again. That is at-least-once
+delivery. For a crawler it is clearly the right trade: fetching one page twice
+is invisible, and losing it is not.
+
+### Recovery
+
+At startup, before seeding, `in_flight` is emptied into `pending` in one
+transaction and the whole journal is replayed through the ordinary in-memory
+`enqueue` in arrival order. Relative dispatch order is therefore exactly what
+it was.
+
+Accrued ageing is not preserved: every recovered entry restarts its promotion
+clock. Since they all restart together their order relative to one another is
+unchanged, and only the absolute wait a long-queued `LOW` URL had already
+served is lost. Persisting the cycle counter would fix that by reaching into
+the in-memory frontier's private scheduling state, which is not a trade worth
+making for a counter that resets at most once per restart.
+
+Recovery is idempotent, so a failed startup can be retried without the second
+attempt finding an empty queue. It stops at capacity rather than raising: a
+node handed a journal larger than its configured frontier starts with what it
+agreed to hold.
+
+### Measured cost
+
+| | In memory | Journalled (`normal`) | Journalled (`full`) |
+|---|---|---|---|
+| Enqueue | 1.6 µs | 86 µs | 479 µs |
+| Dequeue | 1.2 µs | 166 µs | 477 µs |
+| `peek_candidates(32)` | 87.9 µs | 89.8 µs | — |
+
+The third row is the one that matters architecturally: the read path is
+unchanged, because the journal is not on it. Dequeue costs about twice an
+enqueue because a dispatch is three statements — select, delete, insert —
+where an enqueue is one.
+
+Recovery is ~10 µs per URL (100,000 URLs in 0.96 s) at ~240 bytes per URL.
+
+One thing writing this milestone found: the first version pruned the in-flight
+table on **every** take, ordering by `taken_at`, which has no index. That put
+an unindexed sort of the whole table on the dispatch path and made dequeue
+cost 200 µs — *more* than an enqueue, which made no sense and was the clue.
+Pruning by `rowid` (already the primary key, and in take order) and amortising
+it to once per retention window cut dequeue to 166 µs and recovery at 100,000
+URLs from 1.53 s to 0.96 s.
+
+## Retry of failed fetches
+
+Before milestone 18 a failed fetch was reported and the URL was gone. Not
+merely unfetched — *gone*, because deduplication had already recorded it, so
+the next page linking to it would be told the URL had been seen. A momentary
+DNS failure cost a page permanently. The seam had been reserved since M14 in
+`FetchContext.attempt_number`, a field that was always `1`.
+
+### Why the policy is a port and the service asks it
+
+A retry is three decisions — whether, when, and why — and every one of them is
+a judgement that could reasonably be made differently: a different backoff
+shape, a different budget, a different reading of which statuses are worth
+repeating. Judgements that vary belong behind a port, next to AIMD and
+consistent hashing, and the crawl orchestrator's job is to carry one out
+rather than to make one.
+
+The test that keeps this honest reads `crawler_service.py` with its docstrings
+and comments stripped and fails if the word `multiplier`, `max_attempts`,
+`base_delay`, or `max_delay` appears in the executable source, or if anything
+is raised to a power. A second guard fails if the file names a status code.
+Both exist because the natural way to write this feature is a couple of
+`if` statements in the failure branch, and that version works perfectly and
+puts the retry algorithm in two places within a year.
+
+The policy is **pure**: no clock, no I/O, no state between calls. Everything a
+decision needs arrives on the `FetchFailure` it is handed. That is testable
+exhaustively with no fixture, and it is the reason the policy cannot leak —
+there is no per-URL table to grow.
+
+### Why the attempt count lives on the queue entry
+
+The obvious alternative is a table inside the policy keyed by URL. It is worse
+in two independent ways. It dies on restart, which matters more here than it
+would elsewhere: the durable frontier's delivery is at-least-once, so a crash
+re-dispatches in-flight URLs, and a count that reset would let a permanently
+unreachable host be retried from scratch every time the process bounced. And
+it is unbounded — precisely the leak shape the eventing milestone warned about
+in its handoff.
+
+`QueueEntry.attempt` is bounded by construction, one integer per queued URL,
+gone when the URL is. It journals for free, because the journal already
+serialises the entry. The field is read back with a default of `1`, so a
+journal written by an older build recovers as a set of first attempts, which
+is exactly what those entries were; the schema version is deliberately not
+bumped, since the field is optional in both directions and an older build
+reading a newer journal loses a count rather than refusing the file.
+
+`for_retry()` advances the count and preserves everything else. `discovered_at`
+still records when the URL was *first* seen, so queue-age metrics keep
+measuring what they were built to measure. Priority is unchanged: promoting a
+retry would let one failing domain crowd out healthy work, and demoting one
+would bury a URL that is probably fine.
+
+### Why the wait is the politeness controller's
+
+The controller already held every reason a domain waits and applied the
+longest of them. A retry backoff is a fourth reason of exactly that shape, so
+it went there rather than into a new timer — and the alternative is worth
+naming, because it is the version that looks simpler. A per-entry
+`earliest_dispatch_at` honoured by the dispatch gate would be more precise:
+it would hold the URL rather than the domain. It would also put a new
+conditional inside `select()` and `next_wakeup()`, which is the most
+invariant-sensitive code in the system, for a gain that does not justify the
+risk.
+
+Two consequences follow, and both are deliberate rather than tolerated.
+
+**The backoff is a floor, not a schedule.** A retried entry re-enters at the
+back of its priority class, so it is attempted *no sooner than* the deadline
+rather than at it. "No sooner than" is the promise a backoff actually needs to
+make.
+
+**The whole domain is held, not just the URL.** This is the same call
+`Retry-After` already made, and it is defensible on the merits: a host that
+just timed out is evidence about the host, which is exactly why the failure is
+already reported to the rate controller.
+
+The fourth brake is held in its own field rather than reusing
+`retry_after_until`, because one is the site's instruction and the other is
+this crawler's decision, and a backoff must never be able to shorten a
+deadline the site set for itself. Registration **extends** rather than
+replaces: a domain failing repeatedly is asking to be left alone for longer,
+and a later registration that moved the deadline earlier would let a flurry of
+failures reduce the wait.
+
+The backoff is registered **before** the entry is resubmitted, and the order
+is load-bearing under concurrency. A worker running beside this one could
+otherwise peek the requeued entry and dispatch it in the window between the
+two calls, retrying a URL that had just failed with no wait at all. The cost
+of this order is that a submission which then fails leaves a domain briefly
+held for a retry that never happened — a few seconds of extra politeness
+towards a host that has just failed, which is not a cost worth reordering for.
+
+### Why a retryable status ends the iteration
+
+A `503` used to flow into the parser and produce a `COMPLETED` outcome with
+zero links. That was never right and it was harmless until retries existed;
+now it decides whether the page is ever fetched. A status the policy calls
+transient short-circuits before the parse and produces `FETCH_FAILED`
+carrying the status code, so `fetched` and `failed` are both true of it: a
+response arrived and it was not usable.
+
+The two failure shapes are reported differently and then treated alike. An
+exception publishes `FetchFailed`, because nothing arrived. A `503` publishes
+`FetchCompleted` carrying its status, because the transfer completed and
+saying otherwise would be false. Both then reach the same decision, because
+the crawl is in the same position either way.
+
+Deciding whether a response counts as a failure at all is a *second* question
+the port has to answer — `is_transient_status` — and it is asked earlier than
+`decide`, on every response rather than on every failure. Answering it at the
+call site would be the retry algorithm leaking one layer up, so the port
+carries both. It returns `False` for everything when retrying is switched off,
+which is what makes a node with `CRAWLER_RETRY_ENABLED=false` behave exactly
+as one did before this milestone, `503`s included.
+
+### What is not retried, and why
+
+`404`, `403`, `410` — answers about the resource. A redirect loop and an
+oversized body — properties of the site's configuration, which the next
+attempt will find unchanged. A parse failure — the bytes that would not parse
+are the bytes that will arrive again. A routing failure — the page was already
+crawled successfully and only its discoveries were lost. A robots denial —
+nothing failed.
+
+The distinguishing question in every case is whether another request could
+plausibly produce a different answer. Where it could not, retrying costs a
+request to reach the same conclusion.
+
+### The counters, and why the loop keeps them
+
+The retry figures live on `CrawlProgress` rather than on the policy, because
+the loop is the only thing that sees *both* halves. A policy can report how
+many retries it ordered and can never know whether any of them worked. The
+pair worth watching together is `retry_successes_total` against
+`retries_exhausted_total`: the first is the feature working, the second is
+requests spent to conclude a host is down. A node where the second grows and
+the first does not is paying `max_attempts` times over for every failure and
+recovering nothing.
+
+`retry_queue_depth` is derived — scheduled minus attempted, clamped at zero —
+rather than counted, because those two are the only figures anything observes
+and a third counter maintained separately could disagree with both.
+
+### Costs
+
+| | Result |
+|---|---|
+| Retry decision, transient status | 0.92 µs |
+| Retry decision, permanent status | 0.80 µs |
+| Retry decision, jittered | 1.14 µs |
+| Transient-status check | **0.10 µs** |
+| Register a backoff | 0.79 µs |
+| Gate check, backoff outstanding | 0.27 µs |
+| Gate check, no backoff (the ordinary case) | 0.53 µs |
+
+The status check is the row that matters, because it is the only one on the
+*successful* path — every response that arrives is asked. A tuple membership
+test against seven entries, and the figure is recorded to keep it that way.
+The decision itself is paid once per failed fetch, which has already spent a
+network timeout, so a microsecond there is not a number anyone need think
+about.
+
+The gate check being *cheaper* with a backoff outstanding is not a mistake: an
+outstanding deadline returns before the token bucket is consulted.
+
+The bound is the figure the milestone exists for. At the default budget a
+permanently dead host costs **3 requests and 2.5 s of backoff**, and at
+`max_attempts=10` it costs 10 requests and 171 s. Finite either way, which is
+the property that separates a retry from a retry loop.
+
 ## How future milestones fit
 
 Each subsequent milestone fills in a hole that already has a shape:
@@ -2029,17 +3355,80 @@ Each subsequent milestone fills in a hole that already has a shape:
 |---|---|---|---|
 | ~~Redis coordination~~ ✅ | `infrastructure/persistence` | `RingMembershipRepository`, `HeartbeatRepository`, `RateRepository` | port vocabulary aligned; `HashRingConfig`/`RedisConfig` extended |
 | ~~URL execution pipeline~~ ✅ | `infrastructure/scheduling`, `application` | `Frontier` | `ForwardingEnvelope`/`FrontierSnapshot` models, `FrontierConfig`, normalisation |
-| Frontier persistence | `infrastructure/persistence` | `FrontierRepository` | none |
+| ~~Frontier persistence~~ ✅ | `infrastructure/persistence` + `infrastructure/scheduling` | implements the existing `Frontier` port; `FrontierRepository` remains unused and is now redundant | `FrontierConfig` gains four durability settings |
 | ~~Consistent hashing~~ ✅ | `infrastructure/hashing` | `HashRing`, `OwnershipResolver` | ports refined, `VirtualNode`/`RingSnapshot` models added |
 | ~~Heartbeats & cluster observation~~ ✅ | `application` + `infrastructure` | uses `HeartbeatRepository` | `MembershipSnapshot`, heartbeat gains status and version, observation events, `monitor_interval_seconds` |
 | ~~Bloom filter / deduplication~~ ✅ | `infrastructure/persistence` | `BloomRepository` | `URLFingerprint`, `BloomSnapshot`, port replaced by atomic `check_and_add`, dedup events |
+| ~~Failure detection & ownership recovery~~ ✅ | `application` | none — consumes `HashRing` through `OwnershipService` | `FailureState`, `FailureReport`/`NodeFailureRecord`/`FailureTransition`, `RingRebuildResult`, `RecoveryCycle`, `FailureDetectionConfig`, five recovery events |
 | ~~Local politeness engine~~ ✅ | `infrastructure/scheduling` | `DispatchGate` | `PolitenessSnapshot` model, `Clock`, `dispatch_lookahead` |
-| Adaptive rate control (AIMD) | `infrastructure/scheduling` | `RatePolicy` | none — replaces `ConstantRatePolicy` |
+| ~~Adaptive rate control (AIMD)~~ ✅ | `infrastructure/scheduling` | `RatePolicy`, plus a new `RateFeedbackSink` | `DomainRateState`/`RateSnapshot`, `RateFeedback` gained the evidence behind its outcome, six `CRAWLER_RATE_*` dials, three rate events |
 | ~~HTTP fetching~~ ✅ | `infrastructure/http` | `Fetcher` | `FetchResult` extended, `HttpConfig`, fetch events |
 | ~~HTML parsing & link extraction~~ ✅ | `infrastructure/http` | `Parser` | `ParseResult` model, `RobotsDirective`, parse events |
 | ~~Cross-node forwarding~~ ✅ | `infrastructure/network` | `ForwardingTransport`, `EnvelopeRegistry` | `EnvelopeID`, `ForwardingResult`, envelope gains identity and creation time, `ForwardingConfig`, forwarding errors and events |
-| Status/monitoring | `presentation/status` | `StatusReporter` | none (ring visualization already landed here) |
-| Event dispatcher | `infrastructure/messaging` | consumes `core.events` | none |
+| ~~Status/monitoring~~ ✅ | `infrastructure/observability` | none — reads existing snapshots | `OperationalCheck`/`CheckReport`/`ReadinessReport`, `ShutdownReport`, `EffectiveConfiguration`, `ObservabilityConfig`, `CheckStatus`/`HealthStatus`/`ShutdownPhase` |
+| ~~Crawl loop orchestration~~ ✅ | `application` + `infrastructure/scheduling` | none — consumes `Fetcher`, `Parser`, and a new `RateFeedbackReporter` | `CrawlOutcome`/`CrawlProgress` models, `CrawlStatus`, `CRAWLER_SEED_URLS` |
+| ~~Event dispatcher~~ ✅ | `infrastructure/messaging` | new `EventPublisher`/`EventSubscriber`/`EventDispatcher` | `EventDispatchSnapshot`/`SubscriberReport`, `EventingConfig`, six `CRAWLER_EVENTS_*` settings |
+| ~~Retry of failed fetches~~ ✅ | `infrastructure/scheduling` + `application` | new `RetryPolicy`, `RetryBackoffSink` | `FetchFailure`/`RetryDecision` models, `QueueEntry.attempt`, `RetryConfig`, seven `CRAWLER_RETRY_*` settings, two retry events |
+| Canonical URL handling | `application` | none | needs a threat model first — the value is attacker-controlled page content |
+
+### Production readiness
+
+The operability milestone added no crawler feature and changed no crawl
+behaviour. What it added is the surfaces an operator needs, and one design
+note is worth recording because it shaped all of them.
+
+**Four surfaces, one vocabulary.** Startup validation, liveness, readiness,
+and configuration diagnostics all answer the same shape of question — a named
+thing was looked at, an outcome was reached, and there is a sentence about
+what was found. They share `OperationalCheck` and differ only in which checks
+they run and how a verdict is derived. Four near-identical types would have
+meant four renderers and four chances to disagree about what "failed" looks
+like.
+
+Two distinctions inside that vocabulary carry most of the weight:
+
+- **`SKIPPED` is not `PASSED`.** A check that did not run has found nothing,
+  in either direction. Reporting a node with no peers as *failing* its
+  forwarding check would hold it out of service forever; reporting it as
+  *passing* would claim evidence nobody gathered.
+- **`critical` belongs to the check, not the reader.** Only the check knows
+  whether the thing it looked at is something the node cannot work without.
+  That one flag is the entire difference between `DEGRADED` and `UNHEALTHY`,
+  and therefore between a node being left alone and being restarted.
+
+**Health and readiness are different questions.** A failing liveness probe
+restarts the process; a failing readiness probe takes it out of rotation and
+leaves it running. The case that forces the distinction is a Redis outage: the
+node is degraded — it cannot see peers or deduplicate — and still useful,
+because ownership is computed locally rather than looked up. So `/health`
+answers `200` for `degraded`. A probe that failed there would restart every
+node in the cluster simultaneously, for a fault in a component none of them
+contains.
+
+**Shutdown runs outermost-inward**, and the order is the design: stop
+generating work, stop accepting it, let in-flight work finish, write out what
+must survive, then release what the earlier phases were using. Reversing any
+pair breaks the one before it. The only thing that must survive is the
+node's *heartbeat withdrawal* — everything else is either already in Redis
+(the Bloom filter is written through), deliberately per-process (adaptive
+rates), or deliberately in memory (the frontier). Withdrawing turns a
+departure peers would have to *detect* into one they simply observe, which is
+the difference between rebalancing in one observation and rebalancing after
+the full unavailability threshold.
+
+**Metrics read what already exists.** Every number comes from a snapshot some
+component produces for its own reasons; nothing is sampled on the hot path,
+and no crawl decision depends on whether anyone is scraping. Rates are
+exposed as counters rather than pre-averaged gauges, so the averaging window
+belongs to whoever is asking rather than being baked in here.
+
+One thing writing this milestone found: the store-backed sources retry with
+backoff, which is correct on the crawl path and wrong for a scrape — against
+an unreachable Redis the full budget ran to twelve seconds, long enough that
+a scraper would give up and retry, piling connections onto a store already in
+trouble. Every observability source is now bounded at two seconds, and a
+source that exceeds it becomes one recorded error in a report that still
+arrives.
 
 The intended end state for each milestone: write the adapter, add its wiring
 line to `build_composition_root`, add behaviour methods to the relevant
