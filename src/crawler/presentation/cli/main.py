@@ -71,6 +71,22 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="crawler",
         description="Distributed web crawler node control.",
+        # Every command is configured entirely through `CRAWLER_*` environment
+        # variables, so a help page with no examples leaves a reader knowing
+        # the verbs and not how to invoke any of them.
+        epilog=(
+            "examples:\n"
+            "  crawler validate --show-config          every effective setting, secrets withheld\n"
+            "  crawler validate                        is this node fit to start? exit 1 if not\n"
+            "  crawler serve                           run until SIGTERM, then stop in order\n"
+            "  crawler crawl --seed https://a.example  the same, starting from a URL you name\n"
+            "  crawler status                          health, readiness, and metrics, once\n"
+            "  crawler ring --format compact           this node's view of the keyspace\n"
+            "\n"
+            "configuration is read from the environment; see the README for every variable.\n"
+            "  CRAWLER_NODE_ID=node-a CRAWLER_REDIS_HOST=redis.internal crawler serve"
+        ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     parser.add_argument("--version", action="version", version=f"crawler {__version__}")
     subparsers = parser.add_subparsers(dest="command", required=True)

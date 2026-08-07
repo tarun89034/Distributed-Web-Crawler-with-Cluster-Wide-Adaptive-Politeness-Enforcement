@@ -344,15 +344,13 @@ The project remains intentionally focused on the engineering challenges of distr
 - [x] Defines the engineering challenges being addressed.
 - [x] States the desired outcome.
 - [x] Establishes clear project boundaries.
-One improvement I'd make
+## Product Identity
 
-I would add a small callout immediately after the problem statement:
-
-> **Product Identity**
->
 > The Distributed Web Crawler is a distributed systems engineering project first and a web crawler second.
 >
 > Product decisions should reinforce that identity.
+
+This callout is the shortest form of everything above it. When a proposed feature is hard to evaluate against the goals and non-goals, evaluate it against this sentence instead.
 # 4. Goals
 
 ## Purpose
@@ -1930,7 +1928,7 @@ Each workflow is considered successful when:
 - [x] Remains implementation independent.
 - [x] Covers normal and exceptional operation.
 - [x] Aligns workflows with product goals.
-I would add a Workflow State Diagram at the end:
+## Workflow State Diagram
 
 Idle
 
@@ -2327,7 +2325,7 @@ These requirements define the expected operational behaviour of the completed pr
 - [x] Defines recovery expectations.
 - [x] Defines shutdown behaviour.
 - [x] Remains implementation independent.
-"Operational Lifecycle" diagram.
+## Operational Lifecycle
 
 Initialization
 

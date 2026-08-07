@@ -22,6 +22,7 @@ from crawler.core.exceptions import (
 from crawler.core.logging import get_logger
 from crawler.core.models import FetchContext, FetchResult
 from crawler.core.value_objects import URL
+from crawler.infrastructure.http.address_guard import AddressGuard
 from crawler.infrastructure.http.session import HttpSessionProvider
 
 _logger = get_logger(__name__)
@@ -50,7 +51,7 @@ class AiohttpFetcher:
     immediately instead of being logged as a failure and swallowed.
     """
 
-    __slots__ = ("_clock", "_config", "_provider")
+    __slots__ = ("_clock", "_config", "_guard", "_provider")
 
     def __init__(
         self,
@@ -71,6 +72,11 @@ class AiohttpFetcher:
         self._provider = provider
         self._config = config
         self._clock = clock if clock is not None else system_clock
+        # Covers the hosts the resolver never sees. aiohttp short-circuits
+        # resolution for a host that is already a literal address, so
+        # `GuardedResolver` alone would leave `http://127.0.0.1/` — and a
+        # redirect onto one — unchecked. Neither half is sufficient alone.
+        self._guard = AddressGuard(allow_private=config.allow_private_addresses)
 
     async def fetch(self, context: FetchContext) -> FetchResult:
         """Fetch the URL described by ``context``.
@@ -142,6 +148,7 @@ class AiohttpFetcher:
 
     async def _perform(self, url: URL, start: float, identity: dict[str, object]) -> FetchResult:
         """Issue the request and assemble the result."""
+        self._guard.check_url(url)
         session = self._provider.session
         async with session.get(
             url.value,
@@ -153,6 +160,12 @@ class AiohttpFetcher:
             # chain fails.
             max_redirects=self._config.max_redirects + 1,
         ) as response:
+            # Every hop, not only the last: aiohttp has already connected to
+            # each one, and a chain that passed through a private address is
+            # a chain that reached it. Checked before the body is read, so a
+            # refusal costs headers rather than a download.
+            for hop in (*response.history, response):
+                self._guard.check_literal(hop.url.host or "")
             body = await self._read_body(response, url)
             elapsed = time.perf_counter() - start
             result = FetchResult(

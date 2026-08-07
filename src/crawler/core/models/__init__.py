@@ -2,11 +2,17 @@
 
 Models are pure data: frozen, keyword-only dataclasses composed of value
 objects and primitives. They carry no behaviour — business rules live in the
-application services (later milestones). All timestamps are timezone-aware
-UTC ``datetime`` values by convention.
+application services. All timestamps are timezone-aware UTC ``datetime``
+values by convention.
 """
 
 from crawler.core.models.bloom import BloomSnapshot
+from crawler.core.models.canonical import (
+    REASON_CROSS_HOST,
+    REASON_SAME_HOST,
+    REASON_SELF,
+    CanonicalVerdict,
+)
 from crawler.core.models.crawl import CrawlOutcome, CrawlProgress
 from crawler.core.models.deduplication import DeduplicationResult
 from crawler.core.models.dispatch import READY, DispatchCandidate, DispatchDecision
@@ -74,14 +80,18 @@ __all__ = [
     "MODE_INLINE",
     "MODE_QUEUED",
     "READY",
+    "REASON_CROSS_HOST",
     "REASON_DISABLED",
     "REASON_DISALLOWED",
     "REASON_EXHAUSTED",
     "REASON_PERMANENT",
+    "REASON_SAME_HOST",
+    "REASON_SELF",
     "REASON_TRANSIENT",
     "REASON_UNREACHABLE",
     "UNKNOWN_VERSION",
     "BloomSnapshot",
+    "CanonicalVerdict",
     "CheckReport",
     "ClusterHealth",
     "CrawlOutcome",

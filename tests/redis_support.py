@@ -18,6 +18,7 @@ header so it is never ambiguous which one ran.
 import os
 from dataclasses import dataclass
 from enum import StrEnum
+from typing import Final
 
 from redis.asyncio import Redis
 
@@ -64,6 +65,29 @@ def choose_backend() -> RedisBackend:
     return RedisBackend.FAKE
 
 
+#: Connections a test client may open at once.
+#:
+#: Comfortably above anything the suite asks for concurrently. The atomicity
+#: tests are the demanding ones: the largest fires **300** overlapping
+#: ``check_and_add`` calls, each holding a connection for the duration of a
+#: ``MULTI``/``EXEC``. redis-py's async pool raises ``MaxConnectionsError``
+#: when exhausted rather than waiting for one, and that failure reads exactly
+#: like a broken atomicity guarantee while being nothing of the kind.
+#:
+#: ``fakeredis`` has no pool, so this only appears against a real server —
+#: which is what CI runs against and what a laptop with a Docker daemon
+#: running gets. It was invisible here until milestone 19 started the daemon.
+#:
+#: Sized in the test harness rather than in the application, deliberately.
+#: Production fans out nothing like this: ``decide_all`` walks a page's links
+#: **sequentially**, so concurrent Redis work is bounded by
+#: ``CRAWLER_MAX_CONCURRENT_FETCHES`` crawl workers doing one call each. The
+#: production pool is a deployment decision governed by
+#: ``CRAWLER_REDIS_MAX_CONNECTIONS``, and a test's artificial concurrency is
+#: not a reason to move it.
+_TEST_POOL_SIZE: Final = 512
+
+
 def build_client(target: RedisTarget) -> Redis:
     """Return a fresh client for ``target``.
 
@@ -76,4 +100,4 @@ def build_client(target: RedisTarget) -> Redis:
         return fakeredis.aioredis.FakeRedis(decode_responses=True)
     if target.url is None:  # pragma: no cover - defensive
         raise RuntimeError(f"backend {target.backend} requires a url")
-    return Redis.from_url(target.url, decode_responses=True)
+    return Redis.from_url(target.url, decode_responses=True, max_connections=_TEST_POOL_SIZE)

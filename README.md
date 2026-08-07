@@ -3,42 +3,44 @@
 A horizontally scalable web crawler coordinated through Redis, consistent
 hashing, and per-domain rate limiting.
 
-**Status: Milestone 18 — retrying failed fetches.** A discovered URL is
-normalised, checked against a cluster-wide seen-URL filter, routed to its
-owning node (and delivered there if that node is not this one), queued in a
-bounded local frontier, ordered by priority with deterministic ageing, gated by
-a per-domain token bucket, checked against the host's `robots.txt`, fetched
-over HTTP, and parsed into more discovered URLs — a loop that terminates,
-because repeats are recognised once for the whole cluster. Nodes publish
-heartbeats, observe each other, and act on what they see: a node that goes
-quiet is suspected, then concluded unavailable, and the ring is rebuilt without
-it so its domains move to the nodes that remain. Each domain finds its own
-crawl rate by AIMD, and the scheduler is unaware any of it is happening.
+**Status: v1.1.0 — feature complete.** A discovered URL is normalised, checked
+against a cluster-wide seen-URL filter, routed to its owning node (and
+delivered there if that node is not this one), queued in a bounded local
+frontier, ordered by priority with deterministic ageing, gated by a per-domain
+token bucket, checked against the host's `robots.txt`, fetched over HTTP, and
+parsed into more discovered URLs — a loop that terminates, because repeats are
+recognised once for the whole cluster. Nodes publish heartbeats, observe each
+other, and act on what they see: a node that goes quiet is suspected, then
+concluded unavailable, and the ring is rebuilt without it so its domains move
+to the nodes that remain. Each domain finds its own crawl rate by AIMD, and
+the scheduler is unaware any of it is happening.
 
-This milestone made a transient failure **survivable**. A fetch that fails for
-a reason that might pass — a reset connection, a timeout, a `503` — is
-attempted again, up to a budget, after a backoff that grows and is jittered.
-The decision lives entirely behind a `RetryPolicy` port; the attempt count
-rides on the queue entry, so it is journalled with the entry and survives a
-restart; and the wait is registered with the politeness controller, which
-already knew how to hold a domain back and now has a fourth reason to.
+The final milestone added **canonical URL handling**, and the interesting part
+of it is what it refuses to do. `<link rel="canonical">` is attacker-controlled
+page content, so one rule governs the whole feature and is not configurable:
 
-The milestone before it gave the domain events somewhere to **go**. A new
-`EventPublisher` port carries them to a dispatcher in infrastructure — inline
-or over a bounded queue — and three subscribers observe the stream: a counter,
-a uniform log stream, and a flight recorder.
+> A canonical claim may only affect URLs on the host that made it.
 
-Before that came **web standards**: `robots.txt` is retrieved, parsed, cached,
-and obeyed, and `Crawl-delay` became a third brake in the politeness gate.
-Before that, a **durable frontier**: with `CRAWLER_FRONTIER_DURABLE=true` every
-change is journalled to SQLite and a restart replays it in arrival order.
-Before that, the **crawl loop** itself, and before that the node's
-**operational surface** — startup validation, `/health`, `/ready`, `/metrics`,
-orderly shutdown, a chaos suite, and a documentation set:
-[Overview](docs/Overview.md), [Deployment](docs/Deployment.md),
-[Operations](docs/Operations.md), [Runbooks](docs/Runbooks.md),
-[Failure recovery](docs/FailureRecovery.md), and
-[Benchmarks](docs/Benchmarks.md).
+A same-host claim is honoured and enters the pipeline as an ordinary
+discovery — normalise, deduplicate, resolve owner, route — so it can never
+reach the frontier by a side channel. A cross-host claim is rejected and
+recorded. The decision lives behind a `CanonicalPolicy` port; the parser
+still only *extracts* the tag, and `CrawlerService` never compares a host
+itself. See [Canonical URL handling](docs/Architecture.md#canonical-url-handling)
+for the threat model.
+
+Before it, **retry**: a fetch that fails for a reason that might pass — a reset
+connection, a timeout, a `503` — is attempted again, up to a budget, after a
+jittered backoff, with the attempt count riding on the queue entry so it
+survives a restart. Before that, **eventing**: an `EventPublisher` port
+carries domain events to a dispatcher — inline or over a bounded queue — and
+three subscribers observe the stream. Before that, **web standards**:
+`robots.txt` retrieved, parsed, cached, and obeyed, with `Crawl-delay` as a
+third brake in the politeness gate. Before that, a **durable frontier**: with
+`CRAWLER_FRONTIER_DURABLE=true` every change is journalled to SQLite and a
+restart replays it in arrival order. Before that, the **crawl loop** itself,
+and before that the node's **operational surface** — startup validation,
+`/health`, `/ready`, `/metrics`, orderly shutdown, and a chaos suite.
 
 ## The pipeline
 
@@ -371,16 +373,61 @@ node is replicated across 128 virtual nodes to keep those arcs even
 
 ## Requirements
 
-- Python 3.13+
-- [uv](https://docs.astral.sh/uv/)
+- Python 3.13+ and [uv](https://docs.astral.sh/uv/) — to run from source
+- Docker and Docker Compose — to run the container, instead of the above
 
 ## Quickstart
+
+**With Docker**, which needs nothing else installed and brings its own Redis:
+
+```sh
+docker compose up --build                       # Redis and one crawler node
+curl localhost:9101/health                      # the node's own verdict on itself
+curl localhost:9101/metrics | grep pages_fetched
+```
+
+Give it a seed of your own with `CRAWLER_SEED_URLS=https://example.org/ docker
+compose up --build`, and stop it with `docker compose down -v`. `docker compose
+--profile cluster up --build` runs three nodes instead of one — see
+[Running a cluster](#running-a-cluster).
+
+**From source:**
 
 ```sh
 uv sync                          # create .venv and install dev tooling
 uv run crawler validate          # effective configuration + every startup check
 uv run pytest                    # run the test suite
 ```
+
+Running from source with no Redis reachable is *expected* to report a degraded
+node rather than a broken one: ownership is computed locally, so a crawler
+without its coordination store keeps crawling what it owns. Start one with
+`docker run -p 6379:6379 redis:7.4-alpine` if you want the full picture.
+
+## Running a cluster
+
+```sh
+CRAWLER_SEED_URLS=https://example.com/ docker compose --profile cluster up --build
+```
+
+Three nodes and one Redis. Every node is given the *same* seed list, and
+exactly one of them crawls each seed — the one the ring says owns its domain.
+The other two forward their copy and drop it if the owner is not up yet, which
+is why the interesting thing to watch is that `pages_fetched_total` is
+non-zero on exactly one node:
+
+```sh
+for p in 9101 9102 9103; do curl -s localhost:$p/metrics | grep '^crawler_pages_fetched_total'; done
+```
+
+Then stop that node and watch its domains move without any handover protocol:
+
+```sh
+docker compose stop crawler-3
+```
+
+Add `--profile metrics` for a Prometheus at `localhost:9090` already pointed
+at all three.
 
 ## Running a node
 
@@ -491,22 +538,60 @@ about 240 bytes per queued URL.
 
 ## Documentation
 
+Start here:
+
 | | |
 |---|---|
 | [Overview](docs/Overview.md) | What there is, and how it fits together |
+| [Architecture overview](docs/ARCHITECTURE_OVERVIEW.md) | The diagrams — layers, pipeline, ownership, events, recovery |
+| [Final project summary](docs/FINAL_PROJECT_SUMMARY.md) | The project in one document, including what was learned |
+
+Operating it:
+
+| | |
+|---|---|
 | [Deployment](docs/Deployment.md) | Getting a cluster running |
 | [Operations](docs/Operations.md) | Metrics, alerts, and routine work |
-| [Runbooks](docs/Runbooks.md) | One page per fault |
+| [Runbooks](docs/Runbooks.md) | One section per fault |
 | [Failure recovery](docs/FailureRecovery.md) | What happens when a node dies |
 | [Benchmarks](docs/Benchmarks.md) | What is measured, and how to read it |
-| [Architecture](docs/Architecture.md) | Why it is built this way |
+| [Release](docs/Release.md) | Release checklist and versioning policy |
 
-Run every quality gate at once:
+Understanding and extending it:
+
+| | |
+|---|---|
+| [Architecture](docs/Architecture.md) | Why each subsystem is built the way it is |
+| [Engineering handbook](docs/ENGINEERING_HANDBOOK.md) | The architectural constitution and its rationale |
+| [Product requirements](docs/PRD.md) | What the product is for, and what it is not |
+| [Current project state](docs/CURRENT_PROJECT_STATE.md) | The authoritative implementation status |
+| [Repository statistics](docs/REPOSITORY_STATISTICS.md) | Generated from the source, verified by CI |
+| [Changelog](CHANGELOG.md) | What changed, and when |
+| [CLAUDE.md](CLAUDE.md) | The contributor guide — read before changing anything |
+
+Run every quality gate at once — format, lint, types, tests with coverage,
+and the documentation check, in the order CI runs them:
 
 ```sh
 ./scripts/check.sh               # POSIX
 ./scripts/check.ps1              # Windows
 ```
+
+### Coverage
+
+Coverage is a gate, not a statistic: `pytest --cov` fails below the threshold
+in `pyproject.toml`. It is **not** enabled by default, because measuring it
+costs about a third of the suite's runtime and the runtime is what makes the
+suite something you run before every commit.
+
+```sh
+uv run pytest --cov                        # terminal summary, applies the gate
+uv run pytest --cov --cov-report=html      # htmlcov/index.html, line by line
+uv run pytest --cov=crawler.core.models    # one package, while working on it
+```
+
+CI publishes `coverage.xml` as an artifact on every run, including a failing
+one — the run that failed the gate is the one whose report someone needs.
 
 Run every benchmark and write one consolidated report:
 
@@ -776,6 +861,9 @@ development. Key variables:
 | `CRAWLER_RATE_DECREASE_MULTIPLIER` | `0.5` | Factor applied on congestion, in `(0, 1)`. The gap between this and the step is what makes AIMD safe |
 | `CRAWLER_RATE_SUCCESSES_BEFORE_INCREASE` | `5` | Consecutive prompt successes required before a rate rises. One would oscillate |
 | `CRAWLER_RATE_LATENCY_THRESHOLD_SECONDS` | `2.0` | Response time above which a success stops counting towards an increase. Never causes a decrease |
+| `CRAWLER_REQUEST_TIMEOUT_SECONDS` | `30.0` | Per-request timeout budget carried on the crawl configuration. The HTTP client's own three budgets below are what the fetcher enforces |
+| `CRAWLER_REDIS_DB` | `0` | Redis logical database index |
+| `CRAWLER_REDIS_CONNECTION_TIMEOUT_SECONDS` | `5.0` | Budget for establishing a connection and for one command round trip |
 | `CRAWLER_USER_AGENT` | `DistributedCrawler/1.0` | Identifies the crawler to every site |
 | `CRAWLER_HTTP_CONNECT_TIMEOUT_SECONDS` | `10.0` | Budget for establishing a connection |
 | `CRAWLER_HTTP_READ_TIMEOUT_SECONDS` | `30.0` | Budget for any single socket read |
@@ -784,20 +872,24 @@ development. Key variables:
 | `CRAWLER_HTTP_MAX_CONNECTIONS` | `100` | Total pooled connections |
 | `CRAWLER_HTTP_MAX_CONNECTIONS_PER_HOST` | `8` | Pooled connections to any one host |
 | `CRAWLER_HTTP_MAX_RESPONSE_BYTES` | `10485760` | Largest body accepted, after decompression |
-| `CRAWLER_FORWARDING_LISTEN_HOST` / `..._PORT` | `127.0.0.1` / `8900` | Where the `/enqueue` endpoint binds; loopback by default, so exposing a node to the cluster is deliberate |
+| `CRAWLER_HTTP_ALLOW_PRIVATE_ADDRESSES` | `false` | Whether the crawler may connect to non-public addresses — loopback, RFC 1918, link-local, multicast, unique-local. **Leave this off** unless you are deliberately crawling your own network; a crawl frontier is filled from page content, so one published link is all it takes to aim the crawler at a metadata endpoint or a sibling service |
+| `CRAWLER_HTTP_ACCEPT` | `text/html,...` | Default `Accept` header |
+| `CRAWLER_HTTP_ACCEPT_LANGUAGE` | `en` | Default `Accept-Language` header |
+| `CRAWLER_FORWARDING_LISTEN_HOST` / `CRAWLER_FORWARDING_LISTEN_PORT` | `127.0.0.1` / `8900` | Where the `/enqueue` endpoint binds; loopback by default, so exposing a node to the cluster is deliberate |
 | `CRAWLER_FORWARDING_PEERS` | *(empty)* | `node-a=http://host:8900,node-b=…` — static peer addresses; a node with no address for a destination fails with "no address configured" rather than guessing |
 | `CRAWLER_FORWARDING_CONNECT_TIMEOUT_SECONDS` | `2.0` | Budget for connecting to a peer |
 | `CRAWLER_FORWARDING_TOTAL_TIMEOUT_SECONDS` | `10.0` | Budget for one forwarding attempt |
-| `CRAWLER_FORWARDING_MAX_CONNECTIONS` / `..._PER_HOST` | `64` / `16` | Pooled connections to peers |
+| `CRAWLER_FORWARDING_MAX_CONNECTIONS` / `CRAWLER_FORWARDING_MAX_CONNECTIONS_PER_HOST` | `64` / `16` | Pooled connections to peers |
 | `CRAWLER_FORWARDING_MAX_ENVELOPE_BYTES` | `65536` | Largest accepted request body |
 | `CRAWLER_FORWARDING_SEEN_CAPACITY` | `10000` | Envelope ids retained for duplicate suppression |
 | `CRAWLER_FORWARDING_MAX_RETRY_ATTEMPTS` | `3` | Attempts per transient forwarding failure |
-| `CRAWLER_FORWARDING_RETRY_BASE_DELAY_SECONDS` / `..._MAX_...` | `0.05` / `1.0` | Backoff, doubling and capped, with full jitter |
+| `CRAWLER_FORWARDING_RETRY_BASE_DELAY_SECONDS` / `CRAWLER_FORWARDING_RETRY_MAX_DELAY_SECONDS` | `0.05` / `1.0` | Backoff, doubling and capped, with full jitter |
 | `CRAWLER_ROBOTS_ENABLED` | `true` | Whether `robots.txt` is obeyed. The one switch here whose default is the strict position |
 | `CRAWLER_ROBOTS_TTL_SECONDS` | `3600.0` | How long retrieved rules are used — and how long a `5xx` withholds a host |
 | `CRAWLER_ROBOTS_CACHE_SIZE` | `4096` | Origins whose rules are held at once, least-recently-used evicted past that |
 | `CRAWLER_ROBOTS_MAX_BYTES` | `524288` | How much of a `robots.txt` is read. RFC 9309 sets the floor at 500 KiB |
 | `CRAWLER_ROBOTS_ON_UNREACHABLE` | `deny` | What a `5xx` or an unanswered request means. `deny` is RFC 9309's guidance and the only choice that fails safe |
+| `CRAWLER_CANONICAL_ENABLED` | `true` | Whether `<link rel="canonical">` claims are acted on. A claim is honoured only when it names the host that made it; that rule is a security boundary and there is deliberately no setting that relaxes it |
 | `CRAWLER_EVENTS_ENABLED` | `true` | Whether domain events are dispatched to subscribers. Off leaves them as log records |
 | `CRAWLER_EVENTS_ASYNC` | `false` | Whether delivery is deferred to a background task instead of happening inside `publish` |
 | `CRAWLER_EVENTS_QUEUE_CAPACITY` | `4096` | Events held before the queue drops the newest. Ignored when inline |
@@ -826,33 +918,67 @@ src/crawler/
   application/     services orchestrating the domain through ports —
                    CrawlerService (one crawl iteration), routing,
                    deduplication, forwarding, ownership, scheduling,
-                   heartbeats, membership, failure detection, recovery
+                   heartbeats, membership, failure detection, recovery,
+                   monitoring
   infrastructure/  adapters for the ports
     hashing/       consistent hash ring, hash functions, ownership resolver,
                    URL fingerprinting for deduplication
     persistence/   Redis adapters: membership, heartbeats, rate state,
                    seen-URL Bloom filter (atomic check-and-add),
-                   connection pool, retry, JSON serialization
+                   connection pool, retry, JSON serialization;
+                   SQLite frontier journal
     scheduling/    LocalFrontier (bounded priority queue with ageing),
+                   DurableFrontier (the same port, journalled),
                    TokenBucket, PolitenessController — per-domain gating,
                    AdaptiveRatePolicy + RateController (AIMD),
                    RateFeedbackProcessor — responses to rate observations,
+                   ExponentialBackoffRetryPolicy — whether, when, and why
+                   a failed fetch is tried again,
                    HeartbeatScheduler — periodic execution with injected
                    clock and sleep, CrawlLoop — the worker pool that runs
                    the crawl
     http/          AiohttpFetcher + HttpSessionProvider (async fetching
                    with a pooled session), BeautifulSoupParser + encoding
-                   detection (bytes → discovered URLs)
+                   detection (bytes → discovered URLs),
+                   CachingRobotsPolicy + RobotsMatcher (robots.txt),
+                   SameHostCanonicalPolicy (canonical claims)
     network/       ForwardingClient + ForwardingServer (one POST /enqueue
                    endpoint), EnvelopeSerializer, PeerDirectory,
                    BoundedEnvelopeRegistry (transport idempotency)
-    messaging/     filled in by later milestones
+    messaging/     EventDispatcher — inline or queued delivery behind the
+                   EventPublisher port, and the built-in subscribers:
+                   metrics, logging, diagnostics flight recorder
+    observability/ operational HTTP server (/health, /ready, /metrics),
+                   metric sources, startup validation, shutdown reporting
   presentation/
     cli/           `crawler` console script
     status/        RingVisualizer — ASCII ring rendering
   bootstrap/       composition root (the only wiring location)
-tests/             config, value objects, models, errors, hash ring,
-                   ownership, visualization (+ golden/ fixtures)
-docs/              architecture documentation
-scripts/           quality-gate runners, hash-ring benchmark, golden renderer
+tests/             one module per subsystem, flat; *_support.py builders,
+                   conftest.py fixtures, golden/ recorded outputs
+docs/              product, architecture, and operational documentation
+scripts/           quality gates, documentation checker, golden renderer,
+                   and the benchmarks (benchmark_*.py, run_benchmarks.py)
+deploy/            Prometheus scrape configuration for the compose cluster
 ```
+
+## Licence
+
+MIT — see [LICENSE](LICENSE). Runtime dependencies are `aiohttp` (Apache-2.0),
+`beautifulsoup4` (MIT), and `redis` (MIT); nothing copyleft is distributed.
+
+## Contributing
+
+Read [`CLAUDE.md`](CLAUDE.md) first — it is the contributor guide as much as
+the AI one, and it states the architectural rules a change is expected to
+preserve. Then:
+
+```sh
+./scripts/check.sh   # every quality gate, in the order CI runs them
+```
+
+A change is ready when Ruff, MyPy, the test suite, and
+`scripts/check_docs.py` all pass. The last of those verifies the documentation
+still matches the repository — counts, event categories, configuration
+coverage, and cross-links — because those are the claims that rot silently and
+no test catches them.

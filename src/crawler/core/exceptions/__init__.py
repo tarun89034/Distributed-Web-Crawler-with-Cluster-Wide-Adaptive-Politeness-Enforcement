@@ -6,6 +6,7 @@ Import errors from this package, not from the defining module:
 """
 
 from crawler.core.exceptions.errors import (
+    BlockedAddressError,
     BloomFilterError,
     ConfigurationError,
     CrawlerError,
@@ -29,6 +30,7 @@ from crawler.core.exceptions.errors import (
 )
 
 __all__ = [
+    "BlockedAddressError",
     "BloomFilterError",
     "ConfigurationError",
     "CrawlerError",

@@ -1,4 +1,4 @@
-# Runs every quality gate: sync, format check, lint, types, tests.
+# Runs every quality gate, in the order CI runs them.
 $ErrorActionPreference = "Stop"
 Set-Location (Join-Path $PSScriptRoot "..")
 
@@ -14,7 +14,12 @@ if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 uv run mypy
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-uv run pytest
+# Coverage is measured here rather than in `addopts`, so the gate runs it
+# and a contributor iterating on one test does not pay for it every time.
+uv run pytest --cov
+if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+uv run python scripts/check_docs.py
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
 Write-Output "All checks passed."

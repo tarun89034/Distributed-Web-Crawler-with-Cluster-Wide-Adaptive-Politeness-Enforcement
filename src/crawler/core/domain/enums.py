@@ -213,6 +213,34 @@ class RobotsDirective(StrEnum):
     NOFOLLOW = "nofollow"
 
 
+class CanonicalOutcome(StrEnum):
+    """What became of one page's ``<link rel="canonical">`` claim.
+
+    Three outcomes rather than a boolean, because the middle one is neither of
+    the other two and hiding it would make the common case look like an event.
+    The overwhelming majority of pages that declare a canonical declare
+    *themselves*, and counting those as "honoured" would drown the two cases
+    an operator actually wants to see: a claim that moved work into the crawl,
+    and a claim that was refused.
+
+    The distinction is also the security boundary made visible. ``REJECTED``
+    means a page tried to speak for a host it does not serve, and a rising
+    count of it is worth looking at.
+    """
+
+    #: The claim named the page itself. Nothing to do, and nothing to report.
+    SELF_REFERENTIAL = "self-referential"
+
+    #: The claim named another URL on the same host, and was believed. The
+    #: URL enters the crawl as an ordinary discovery.
+    HONOURED = "honoured"
+
+    #: The claim named a URL on a different host, and was refused. Recorded
+    #: and acted on nowhere — see ``CanonicalPolicy`` for why this is not
+    #: configurable.
+    REJECTED = "rejected"
+
+
 class RobotsStatus(StrEnum):
     """Where a host's ``robots.txt`` rules came from.
 

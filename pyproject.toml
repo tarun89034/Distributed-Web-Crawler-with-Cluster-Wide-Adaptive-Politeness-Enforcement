@@ -1,9 +1,33 @@
 [project]
 name = "distributed-web-crawler"
-version = "0.1.0"
+# Declared dynamic and read from `src/crawler/__init__.py` below. The version
+# was previously written in both files, which is one edit away from a package
+# whose metadata and `--version` disagree — and the disagreement only shows up
+# once someone is trying to work out which build is running.
+dynamic = ["version"]
 description = "A distributed web crawler built on asyncio, Redis coordination, and consistent hashing."
 readme = "README.md"
 requires-python = ">=3.13"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [{ name = "Tarun Yadav" }]
+keywords = [
+    "crawler",
+    "distributed-systems",
+    "consistent-hashing",
+    "asyncio",
+    "redis",
+    "hexagonal-architecture",
+]
+classifiers = [
+    "Development Status :: 5 - Production/Stable",
+    "Intended Audience :: Developers",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Internet :: WWW/HTTP :: Indexing/Search",
+    "Topic :: Software Development :: Libraries :: Application Frameworks",
+    "Typing :: Typed",
+]
 dependencies = [
     # Asynchronous HTTP client for the fetcher.
     "aiohttp>=3.11",
@@ -13,6 +37,12 @@ dependencies = [
     "redis>=5.2",
 ]
 
+[project.urls]
+Homepage = "https://github.com/tarun89034/Distributed-Web-Crawler-with-Cluster-Wide-Adaptive-Politeness-Enforcement"
+Documentation = "https://github.com/tarun89034/Distributed-Web-Crawler-with-Cluster-Wide-Adaptive-Politeness-Enforcement/tree/main/docs"
+Repository = "https://github.com/tarun89034/Distributed-Web-Crawler-with-Cluster-Wide-Adaptive-Politeness-Enforcement"
+Changelog = "https://github.com/tarun89034/Distributed-Web-Crawler-with-Cluster-Wide-Adaptive-Politeness-Enforcement/blob/main/CHANGELOG.md"
+
 [project.scripts]
 crawler = "crawler.presentation.cli.main:main"
 
@@ -20,8 +50,17 @@ crawler = "crawler.presentation.cli.main:main"
 requires = ["hatchling"]
 build-backend = "hatchling.build"
 
+[tool.hatch.version]
+path = "src/crawler/__init__.py"
+
 [tool.hatch.build.targets.wheel]
 packages = ["src/crawler"]
+
+[tool.hatch.build.targets.sdist]
+# An sdist should be able to rebuild and re-verify itself, so the tests and
+# the quality-gate configuration travel with it. The benchmarks do not: they
+# are a development tool that measures a machine, not part of the package.
+include = ["src/", "tests/", "docs/", "README.md", "LICENSE", "CHANGELOG.md", "pyproject.toml"]
 
 [dependency-groups]
 dev = [
@@ -32,6 +71,7 @@ dev = [
     "mypy>=1.14",
     "pytest>=8.3",
     "pytest-asyncio>=0.25",
+    "pytest-cov>=6.0",
     "ruff>=0.9",
     "testcontainers>=4.9",
 ]
@@ -80,6 +120,35 @@ ignore_missing_imports = true
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+# Coverage is *not* in `addopts`. Measuring it costs roughly a third of the
+# suite's runtime, and the runtime is what makes the suite something a
+# contributor runs before every commit rather than once a day. It is opt-in
+# via `--cov`, and the CI job that gates on it asks for it explicitly.
 addopts = "-q --strict-markers"
 asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
+
+
+[tool.coverage.run]
+source = ["src/crawler"]
+branch = true
+# Concurrency matters here: the crawl loop and the dispatcher run work in
+# tasks, and without this their lines are recorded as unreached.
+concurrency = ["thread"]
+
+[tool.coverage.report]
+show_missing = true
+skip_covered = true
+# The gate. Set at the level the suite already reaches rather than an
+# aspiration, so a drop is a regression someone introduced rather than a
+# target nobody has met yet.
+fail_under = 90
+exclude_also = [
+    # Lines that exist for the type checker and never run.
+    'if TYPE_CHECKING:',
+    '\.\.\.$',
+    # Defensive branches guarding conditions the type system already excludes;
+    # each is marked at its site with a reason.
+    'pragma: no cover',
+    'raise NotImplementedError',
+]

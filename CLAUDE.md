@@ -130,6 +130,12 @@ a test that fails the build. Breaking one is not a style question.
   never awaited; nothing downstream reads what it did.
 - **The frontier journal is per node.** Two nodes on one file would each
   recover the other's URLs and crawl domains they do not own.
+- **A canonical claim may only affect URLs on the host that made it.** The
+  seen-URL filter is shared and cannot delete, so a cross-host claim taken at
+  face value would let one page bar arbitrary URLs from the crawl permanently.
+  An honoured claim goes through deduplication and routing like any other
+  discovery — never straight into a frontier — which is also why canonical
+  cycles terminate.
 
 ---
 
@@ -156,6 +162,15 @@ Robots Policy
 
 - decides *whether* a URL may be fetched
 - never decides *when* — that is the Politeness Controller's
+
+Canonical Policy
+
+- decides whether a page's `<link rel="canonical">` claim may be believed
+- honours a claim only when it names the host that made it
+- that rule is a **security boundary**, not a preference, and is not
+  configurable
+- never places anything itself — an honoured claim is handed back and enters
+  the crawl as an ordinary discovery
 
 Politeness Controller
 

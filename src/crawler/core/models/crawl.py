@@ -15,7 +15,7 @@ populated. Naming the outcomes puts that decision in one place.
 
 from dataclasses import dataclass
 
-from crawler.core.domain import CrawlStatus
+from crawler.core.domain import CanonicalOutcome, CrawlStatus
 from crawler.core.value_objects import URL
 
 
@@ -58,6 +58,19 @@ class CrawlOutcome:
             on nowhere, because this crawler maintains no index — the
             directive is reported so an operator can see it was received, and
             honouring it requires nothing further.
+        canonical_url: The URL the page declared as its canonical form, if it
+            declared one. Recorded **whatever was decided about it**, so a
+            rejected claim leaves evidence: an operator looking into a host
+            that keeps naming URLs it does not serve needs to see what it
+            named, and a counter alone cannot say.
+        canonical_outcome: What was decided about that claim — honoured,
+            rejected, or self-referential — or ``None`` when the page declared
+            no canonical or this node is not acting on them. Carried
+            separately from ``canonical_placed`` because "believed" and
+            "queued something" are different facts: an honoured claim naming a
+            URL the crawler already has is believed and queues nothing.
+        canonical_placed: Whether that claim was honoured *and* produced a URL
+            this node queued.
         failure_reason: What went wrong, in a sentence, when something did.
             Also carries the explanation of a ``ROBOTS_DENIED`` outcome, where
             nothing went wrong and there is still something to say.
@@ -85,6 +98,9 @@ class CrawlOutcome:
     dropped_links: int = 0
     nofollow: bool = False
     noindex: bool = False
+    canonical_url: URL | None = None
+    canonical_outcome: CanonicalOutcome | None = None
+    canonical_placed: bool = False
     failure_reason: str | None = None
     attempt: int = 1
     retry_scheduled: bool = False
@@ -195,6 +211,27 @@ class CrawlProgress:
         pages_noindex: Pages that asked not to be indexed. Recorded so the
             directive is visible; this crawler has no index, so nothing else
             follows from it.
+        canonical_honoured: Canonical claims believed — a page naming another
+            URL on its own host.
+        canonical_placed: Of those, the ones that queued a URL. Lower than
+            ``canonical_honoured`` whenever the named URL had been seen
+            already, which is the ordinary case on a site the crawler has
+            worked through.
+        canonical_rejected: Claims refused for naming a host the page does not
+            serve. **The security boundary, counted.** A host driving this
+            upward is either misconfigured or attempting to bar URLs it does
+            not own from the crawl.
+
+            There is deliberately no separate cross-host counter beside this
+            one. Naming a foreign host is the *only* ground on which a claim
+            is refused, so a second counter would be a second name for this
+            number — and two names for one number is how a metric and its
+            documentation come to disagree. If another ground is ever added,
+            the reason belongs on the verdict and the split belongs here, in
+            that order.
+        canonical_self: Claims naming the page itself, which ask for nothing
+            and get it. Counted so the other three can be read against the
+            volume of pages that carry the tag at all — most of them.
         fetch_seconds: Total wall-clock time spent fetching.
         retries_scheduled: Failed attempts that were requeued.
         retries_exhausted: URLs given up after their last permitted attempt.
@@ -219,6 +256,10 @@ class CrawlProgress:
     pages_robots_denied: int = 0
     pages_nofollow: int = 0
     pages_noindex: int = 0
+    canonical_honoured: int = 0
+    canonical_placed: int = 0
+    canonical_rejected: int = 0
+    canonical_self: int = 0
     fetch_seconds: float = 0.0
     retries_scheduled: int = 0
     retries_exhausted: int = 0

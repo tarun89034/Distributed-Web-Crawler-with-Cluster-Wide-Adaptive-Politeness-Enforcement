@@ -36,7 +36,15 @@ def redis_target() -> Iterator[RedisTarget]:
         return
 
     if docker_is_available():
-        from testcontainers.redis import RedisContainer
+        # `testcontainers.community.redis` is where this moved; the old path
+        # still works and warns. Imported by preference with a fallback rather
+        # than pinned, so the suite runs against either version of the
+        # package — a test-only dependency is not worth a floor that stops
+        # someone running the tests.
+        try:
+            from testcontainers.community.redis import RedisContainer
+        except ImportError:  # pragma: no cover - depends on the installed version
+            from testcontainers.redis import RedisContainer
 
         with RedisContainer("redis:7-alpine") as container:
             host = container.get_container_host_ip()
@@ -107,7 +115,13 @@ async def http_server() -> AsyncIterator[str]:
 
 @pytest.fixture
 def http_config() -> HttpConfig:
-    """HTTP settings with short timeouts, so failure tests stay fast."""
+    """HTTP settings with short timeouts, so failure tests stay fast.
+
+    ``allow_private_addresses=True`` because every fetcher test serves from a
+    loopback server, which the address guard exists to refuse. Opting out here
+    rather than weakening the default is deliberate: the tests that assert the
+    guard *works* build their own config and leave it on.
+    """
     return HttpConfig(
         connect_timeout_seconds=2.0,
         read_timeout_seconds=1.0,
@@ -118,6 +132,7 @@ def http_config() -> HttpConfig:
         max_response_bytes=2 * 1024 * 1024,
         accept="text/html,*/*;q=0.8",
         accept_language="en",
+        allow_private_addresses=True,
     )
 
 

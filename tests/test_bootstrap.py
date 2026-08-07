@@ -249,3 +249,57 @@ class TestOwnershipIndependenceFromRedis:
             assert root._redis is None
         finally:
             await root.aclose()
+
+
+class TestColdStartOrdering:
+    """The ring must be populated before anything tries to resolve ownership.
+
+    Found by running the compose stack in milestone 19: a node started with
+    seeds against a fresh Redis logged `cannot resolve owner: ring is empty`,
+    dropped every seed, and then polled an empty frontier forever while
+    reporting itself healthy. Both schedulers run their first tick immediately,
+    but "immediately" means *when the event loop gets round to it*, and the
+    caller's very next act is to seed.
+    """
+
+    def _cold_root(self, provider: RedisConnectionProvider, **env: str) -> CompositionRoot:
+        return build_composition_root(
+            MappingConfigSource({"CRAWLER_NODE_ID": "node-cold", **env}),
+            redis_provider=provider,
+        )
+
+    async def test_observation_populates_the_ring_before_it_returns(
+        self, redis_provider: RedisConnectionProvider
+    ) -> None:
+        root = self._cold_root(redis_provider)
+        try:
+            assert root.ownership_service.members() == ()
+            await root.start_cluster_observation()
+            # Not "eventually" — by the time the call returns. Anything weaker
+            # is the race this exists to close.
+            assert root.ownership_service.members() == (NodeID("node-cold"),)
+        finally:
+            await root.aclose()
+
+    async def test_a_seed_can_be_routed_immediately_afterwards(
+        self, redis_provider: RedisConnectionProvider
+    ) -> None:
+        """The property that actually matters, stated in the caller's terms."""
+        root = self._cold_root(redis_provider, CRAWLER_SEED_URLS="https://example.com/")
+        try:
+            await root.start_cluster_observation()
+            assert await root.submit_seeds() == 1
+        finally:
+            await root.aclose()
+
+    async def test_this_node_is_in_the_ring_it_built(
+        self, redis_provider: RedisConnectionProvider
+    ) -> None:
+        """Publishing precedes observing, or a node builds a ring without itself."""
+        root = self._cold_root(redis_provider)
+        try:
+            await root.start_cluster_observation()
+            owner = root.ownership_service.owner_for(DomainName("example.com"))
+            assert owner == NodeID("node-cold")
+        finally:
+            await root.aclose()

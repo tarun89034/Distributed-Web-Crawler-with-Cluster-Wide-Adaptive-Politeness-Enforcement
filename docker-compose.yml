@@ -1,0 +1,151 @@
+# A development cluster: Redis, and crawler nodes that find each other through
+# it. Not a production manifest — it binds to loopback, keeps no Redis
+# persistence, and gives every node a fixed identity — but it is the real
+# image running the real code, so what fails here fails the same way there.
+#
+#   docker compose up --build                 one node
+#   docker compose --profile cluster up --build   three nodes, forwarding to each other
+#   docker compose --profile metrics up --build   add Prometheus
+#
+# The profiles are additive; `--profile cluster --profile metrics` runs both.
+
+name: distributed-web-crawler
+
+x-crawler-common: &crawler-common
+  build:
+    context: .
+    dockerfile: Dockerfile
+    args:
+      VERSION: "1.0.0"
+  image: distributed-web-crawler:1.0.0
+  depends_on:
+    redis:
+      condition: service_healthy
+  restart: unless-stopped
+  # The node stops in five ordered phases and the last of them withdraws its
+  # heartbeat, which is what turns a departure peers would have to *detect*
+  # into one they simply observe. Thirty seconds is far more than it needs and
+  # costs nothing when it finishes sooner.
+  stop_grace_period: 30s
+  stop_signal: SIGTERM
+
+x-crawler-env: &crawler-env
+  CRAWLER_REDIS_HOST: redis
+  CRAWLER_LOG_LEVEL: INFO
+  CRAWLER_LOG_FORMAT: json
+  # Deliberately small for a development run: a laptop crawling the open web
+  # at production concurrency is a laptop that has become a nuisance to
+  # whichever host it found first.
+  CRAWLER_MAX_CONCURRENT_FETCHES: "4"
+  CRAWLER_RATE_DEFAULT_RPS: "1.0"
+  CRAWLER_MAX_DEPTH: "3"
+
+services:
+  redis:
+    image: redis:7.4-alpine
+    # Coordination state only — membership, heartbeats, rate state, the
+    # seen-URL filter. Nothing here is a source of truth that cannot be
+    # rebuilt, which is why this runs without persistence: losing it costs a
+    # cluster its shared memory of what it has seen, not its ability to crawl.
+    command: ["redis-server", "--save", "", "--appendonly", "no"]
+    ports:
+      - "127.0.0.1:6379:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 5s
+
+  # -------------------------------------------------------------------------
+  # The default node. `docker compose up` runs this one and Redis.
+  # -------------------------------------------------------------------------
+  crawler-1:
+    <<: *crawler-common
+    container_name: crawler-1
+    environment:
+      <<: *crawler-env
+      CRAWLER_NODE_ID: node-1
+      # Every node may safely be given the *same* seed list: a seed is routed
+      # like any other URL, so each is queued by whichever node owns its
+      # domain and ignored by the rest. Identical configuration across the
+      # cluster therefore crawls each seed exactly once.
+      CRAWLER_SEED_URLS: "${CRAWLER_SEED_URLS:-https://example.com/}"
+      # Peers are static by design — service discovery is a separate concern,
+      # and a node that cannot reach a peer should say "no address configured"
+      # rather than guess one. Naming all three here is harmless when the
+      # other two are not running: an unreachable peer's work is counted as
+      # dropped, not raised.
+      #
+      # Expect `transient forwarding failure` warnings for the first second or
+      # two of a cluster start. Three nodes coming up together each open a
+      # forwarding client before their peers' inbound endpoints are listening,
+      # so the seed one node tries to hand to another can fail all three
+      # attempts. Nothing is lost: every node is given the same seed list, so
+      # the node that *owns* a seed places it locally whether or not anyone
+      # managed to forward a copy. The warnings stop once the endpoints are up.
+      CRAWLER_FORWARDING_PEERS: "node-1=http://crawler-1:8900,node-2=http://crawler-2:8900,node-3=http://crawler-3:8900"
+    ports:
+      - "127.0.0.1:9101:9100"
+    volumes:
+      - crawler-1-data:/var/lib/crawler
+
+  # -------------------------------------------------------------------------
+  # Two more nodes, under the `cluster` profile. Bring them up to watch
+  # ownership move: each node computes the same ring from the same membership,
+  # so a URL is crawled by exactly one of them and `docker stop crawler-3`
+  # redistributes its domains without anything coordinating the handover.
+  # -------------------------------------------------------------------------
+  crawler-2:
+    <<: *crawler-common
+    container_name: crawler-2
+    profiles: ["cluster"]
+    environment:
+      <<: *crawler-env
+      CRAWLER_NODE_ID: node-2
+      CRAWLER_SEED_URLS: "${CRAWLER_SEED_URLS:-https://example.com/}"
+      CRAWLER_FORWARDING_PEERS: "node-1=http://crawler-1:8900,node-2=http://crawler-2:8900,node-3=http://crawler-3:8900"
+    ports:
+      - "127.0.0.1:9102:9100"
+    volumes:
+      - crawler-2-data:/var/lib/crawler
+
+  crawler-3:
+    <<: *crawler-common
+    container_name: crawler-3
+    profiles: ["cluster"]
+    environment:
+      <<: *crawler-env
+      CRAWLER_NODE_ID: node-3
+      CRAWLER_SEED_URLS: "${CRAWLER_SEED_URLS:-https://example.com/}"
+      CRAWLER_FORWARDING_PEERS: "node-1=http://crawler-1:8900,node-2=http://crawler-2:8900,node-3=http://crawler-3:8900"
+    ports:
+      - "127.0.0.1:9103:9100"
+    volumes:
+      - crawler-3-data:/var/lib/crawler
+
+  # -------------------------------------------------------------------------
+  # Prometheus, under the `metrics` profile. Scrapes what the nodes already
+  # expose; nothing in the crawler changes because it is running.
+  # -------------------------------------------------------------------------
+  prometheus:
+    image: prom/prometheus:v3.1.0
+    profiles: ["metrics"]
+    command:
+      - "--config.file=/etc/prometheus/prometheus.yml"
+      - "--storage.tsdb.retention.time=24h"
+    ports:
+      - "127.0.0.1:9090:9090"
+    volumes:
+      - ./deploy/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+    depends_on:
+      - crawler-1
+
+volumes:
+  # Named per node, never shared. A frontier journal is one node's pending
+  # work; two nodes on one volume would each recover the other's URLs and
+  # crawl domains they do not own — the one way to break derived ownership
+  # without touching the ring.
+  crawler-1-data:
+  crawler-2-data:
+  crawler-3-data:

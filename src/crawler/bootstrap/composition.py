@@ -36,6 +36,7 @@ from crawler.core.config import (
 from crawler.core.exceptions import CrawlerError
 from crawler.core.interfaces import (
     BloomRepository,
+    CanonicalPolicy,
     ConfigurationProvider,
     EnvelopeRegistry,
     Fetcher,
@@ -60,6 +61,7 @@ from crawler.infrastructure.http import (
     BeautifulSoupParser,
     CachingRobotsPolicy,
     HttpSessionProvider,
+    SameHostCanonicalPolicy,
 )
 from crawler.infrastructure.messaging import (
     DiagnosticsSubscriber,
@@ -645,6 +647,25 @@ class CompositionRoot:
             )
         return self._robots_policy
 
+    @property
+    def canonical_policy(self) -> CanonicalPolicy:
+        """Decides whether a page's canonical claim may be believed.
+
+        Constructed fresh each time rather than cached, which is the one place
+        this class deliberately does not memoise. The policy is stateless and
+        holds nothing — no cache, no clock, no counters — so two instances are
+        indistinguishable, and a cached reference would imply an identity that
+        does not exist. Sharing it would also invite someone to reach for the
+        instance in order to inspect something, and there is nothing to
+        inspect.
+
+        Annotated with the port, so nothing above infrastructure learns which
+        rule is in force. What the rule *is* is not a deployment decision —
+        see :class:`~crawler.core.interfaces.CanonicalPolicy` — but which
+        object answers is still infrastructure's business.
+        """
+        return SameHostCanonicalPolicy()
+
     def robots_policy_if_built(self) -> CachingRobotsPolicy | None:
         """Return the robots policy, or ``None`` if it was never built.
 
@@ -741,7 +762,10 @@ class CompositionRoot:
         The robots policy is passed only when enforcement is enabled, on the
         same principle: switching it off should leave the node without the
         machinery, not with machinery that answers yes to everything. The
-        retry policy follows the same rule.
+        retry and canonical policies follow the same rule — and for the
+        canonical policy the principle is load-bearing rather than tidy, since
+        a policy object that could be swapped for a permissive one would be a
+        security boundary with a seam in it.
         """
         if self._crawler_service is None:
             robots = self.robots_policy if self._config.robots.enabled else None
@@ -762,6 +786,7 @@ class CompositionRoot:
                 # since nothing else produces a crawl delay and a sink with no
                 # source would be wiring that does nothing.
                 crawl_delay=self._politeness if robots is not None else None,
+                canonical=self.canonical_policy if self._config.canonical.enabled else None,
                 retry=self._fetch_retry_policy,
                 # And `RetryBackoffSink` structurally as well — the fourth
                 # thing the controller answers to without naming any of them.
@@ -1030,7 +1055,31 @@ class CompositionRoot:
         configuration, a test, or a one-shot tool has no business announcing
         itself to the cluster, and a node that starts these loops is making a
         claim about being part of it.
+
+        **The first heartbeat and the first observation happen here, awaited,
+        before either loop is started.** Starting the loops only would return
+        with the ring still empty — the schedulers run their first tick
+        immediately, but immediately means "as soon as the event loop gets
+        round to it", and the caller's next act is to seed. On a cold cluster
+        that race is real and it is lost about as often as it is won: the seed
+        reaches ownership resolution before this node has registered itself,
+        fails with an empty ring, and is dropped. Nothing re-seeds afterwards,
+        so a node started with seeds against a fresh Redis crawls nothing at
+        all, forever, while reporting itself healthy.
+
+        Publishing before observing is the order that matters: a node that
+        observed first would not find its own heartbeat and would build a ring
+        without itself in it.
+
+        The loops each run once more when they start, so this costs one extra
+        heartbeat and one extra observation at t=0. That is deliberate and
+        cheap. It is *one* duplicate at startup rather than one per interval,
+        which is the thing :attr:`membership_scheduler` warns against — the
+        detector's thresholds count consecutive observations, and doubling
+        their rate would halve its patience for the life of the process.
         """
+        await self.heartbeat_publisher.publish()
+        await self.recovery_coordinator.run_once()
         await self.heartbeat_scheduler.start()
         await self.membership_scheduler.start()
 

@@ -16,6 +16,7 @@ from typing import Final, final
 
 from crawler.core.config import RetryConfig
 from crawler.core.exceptions import (
+    BlockedAddressError,
     NetworkError,
     ResponseTooLargeError,
     TooManyRedirectsError,
@@ -39,6 +40,11 @@ from crawler.core.models import (
 _PERMANENT_ERRORS: Final[tuple[type[NetworkError], ...]] = (
     TooManyRedirectsError,
     ResponseTooLargeError,
+    # A refused address is a refusal by this crawler, not a failure by the
+    # host. Retrying it would spend the whole budget arriving at the same
+    # answer, and the answer will not change until an operator changes the
+    # configuration.
+    BlockedAddressError,
 )
 
 #: Fraction of the computed backoff that is never jittered away. Jitter

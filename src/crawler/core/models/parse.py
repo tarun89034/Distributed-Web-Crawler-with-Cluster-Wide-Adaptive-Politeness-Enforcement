@@ -11,9 +11,10 @@ class ParseResult:
     """Everything extracted from one fetched page.
 
     The parser reports what a document *says*. It decides nothing: no URL is
-    filtered for having been seen before, none is scheduled, and the
-    canonical URL and robots directives are recorded rather than obeyed.
-    Those are separate decisions belonging to separate milestones.
+    filtered for having been seen before, none is scheduled, and the canonical
+    URL and robots directives are recorded rather than obeyed. Obeying them is
+    a decision about the crawl, taken by ``CrawlerService`` against the
+    ``RobotsPolicy`` and ``CanonicalPolicy`` ports — never here.
 
     Attributes:
         source_url: The URL the document was served from — the base that
@@ -29,7 +30,9 @@ class ParseResult:
             set are ignored.
         canonical_url: The URL from ``<link rel="canonical">``, resolved and
             normalised, or ``None``. Recorded only — it does **not** replace
-            ``source_url``.
+            ``source_url``, and this model carries no opinion about whether
+            the claim should be believed. It is attacker-controlled page
+            content; ``CanonicalPolicy`` decides what may be done with it.
         encoding: The encoding the body was actually decoded with.
         parse_duration_seconds: Wall-clock time spent parsing.
     """

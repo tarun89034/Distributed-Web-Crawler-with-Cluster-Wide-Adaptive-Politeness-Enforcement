@@ -1,8 +1,10 @@
-# Architecture Overview
+# Overview
 
 A short tour, for somebody who has to operate this rather than change it.
 [Architecture.md](Architecture.md) is the long form and explains *why* each
 decision was made; this explains *what there is* and how the pieces fit.
+[ARCHITECTURE_OVERVIEW.md](ARCHITECTURE_OVERVIEW.md) is the same territory as
+diagrams, if that is how you prefer to read.
 
 ## What it is
 
@@ -251,12 +253,56 @@ is failing. `CRAWLER_RETRY_ENABLED=false` removes the machinery entirely, and a
 node without it behaves exactly as one did before the milestone — including
 handing a `503` to the parser like any other response.
 
-## What is not built yet
+## Canonical URLs
 
-| Missing | Consequence |
+A page may declare `<link rel="canonical" href="…">` to say where its content
+really lives. The crawler acts on that, under one rule:
+
+> A canonical claim may only affect URLs on the host that made it.
+
+A same-host claim is believed and the named URL enters the crawl as an
+ordinary discovery — normalised, deduplicated, routed, queued, exactly like a
+link. A claim naming another host is refused, counted, and logged.
+
+**That rule is a security boundary, and there is no setting that relaxes it.**
+The reason is worth one paragraph, because the alternative looks harmless. The
+natural implementation is to treat the declared URL as the deduplication key
+for the page just fetched — the crawler has this content, so mark the
+canonical form as seen. That hands any page on the internet the power to
+record an *arbitrary* URL as seen, in a Bloom filter that is shared across the
+cluster and **cannot delete**. One tag would bar one URL from the crawl
+permanently.
+
+Comparison is on the host, not the whole origin, so an `http` page may name
+its `https` self — the commonest honest use of the tag. There is no
+public-suffix list, so `a.example.com` and `example.com` are different hosts
+and a claim across them is refused. The conservatism runs in the direction
+that costs coverage rather than the direction that costs safety.
+
+Three useful properties fall out of placing an honoured claim through the
+normal pipeline rather than writing it into a frontier: two pages naming each
+other terminate, because deduplication ends it; an honoured claim never
+forwards, because same host means same owner; and the link counters stay
+honest, because the claim is placed beside the page's links rather than
+counted among them.
+
+`nofollow` withholds the canonical too. A page that asked for none of its
+outbound references to be taken up should not have one taken up.
+
+On by default, at about 9 µs per page. `CRAWLER_CANONICAL_ENABLED=false`
+records the claim and acts on it nowhere.
+
+## What is deliberately not built
+
+Everything on the roadmap is delivered. What remains absent is absent by
+decision, and the decisions are argued in [PRD.md](PRD.md) §5.
+
+| Not built | Why |
 |---|---|
-| **Canonical URL handling** | `ParseResult.canonical_url` is recorded and unused. It needs a threat model before it needs code: the value is attacker-controlled page content. |
-| **Deployment tooling** | No container image or manifest. |
+| An index, ranking, or query surface | This is a crawler. Consuming crawl output is a different system with different problems. |
+| JavaScript rendering | A browser engine is a different engineering problem, and would put one in the fetch path. |
+| Cross-host canonical claims | Not an omission — a refusal. Honouring one would let any page bar arbitrary URLs from the crawl permanently. See [Architecture.md](Architecture.md#canonical-url-handling). |
+| Machine learning of any kind | Nothing here needs it, and it would obscure what the project is for. |
 
 ## Where to go next
 

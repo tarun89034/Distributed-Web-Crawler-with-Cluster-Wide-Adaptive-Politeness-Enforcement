@@ -5,6 +5,7 @@ wall-clock timing.
 """
 
 import dataclasses
+import logging
 from datetime import UTC, datetime, timedelta
 
 import pytest
@@ -537,19 +538,31 @@ class TestNoStarvationUnderLoad:
 
         total = 100_000
         domains = 200
-        for index in range(total):
-            await scheduler.submit(an_entry(f"d{index % domains:03d}.example", f"p{index}"))
+        # Logging is disabled for the duration, and the reason is worth
+        # recording because it looked like a slow test for a long time. This
+        # test emits roughly 300,000 DEBUG records, and pytest captures every
+        # one: the scheduling work takes about five seconds and the capture
+        # took two to three *minutes*, which was most of the suite's wall
+        # time. Nothing here asserts on a log record, so the capture bought
+        # nothing. `logging.disable` is restored in `finally` so a failure
+        # cannot leave the rest of the session silent.
+        logging.disable(logging.CRITICAL)
+        try:
+            for index in range(total):
+                await scheduler.submit(an_entry(f"d{index % domains:03d}.example", f"p{index}"))
 
-        dispatched = 0
-        stalls = 0
-        while dispatched < total:
-            entry = await scheduler.dispatch_next()
-            if entry is None:
-                stalls += 1
-                assert stalls < 10_000, "dispatch stalled without progress"
-                clock.advance(1.0)
-                continue
-            dispatched += 1
+            dispatched = 0
+            stalls = 0
+            while dispatched < total:
+                entry = await scheduler.dispatch_next()
+                if entry is None:
+                    stalls += 1
+                    assert stalls < 10_000, "dispatch stalled without progress"
+                    clock.advance(1.0)
+                    continue
+                dispatched += 1
+        finally:
+            logging.disable(logging.NOTSET)
 
         assert dispatched == total
         assert await scheduler.is_idle()

@@ -7,6 +7,7 @@ protocols; concrete adapters live in ``crawler.infrastructure`` and are
 wired in at the composition root. No implementations exist in this package.
 """
 
+from crawler.core.interfaces.canonical import CanonicalPolicy
 from crawler.core.interfaces.configuration import ConfigurationProvider
 from crawler.core.interfaces.coordination import (
     HashRing,
@@ -43,6 +44,7 @@ from crawler.core.interfaces.robots import RobotsPolicy
 
 __all__ = [
     "BloomRepository",
+    "CanonicalPolicy",
     "ConfigurationProvider",
     "CrawlDelaySink",
     "DispatchGate",

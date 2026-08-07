@@ -58,6 +58,7 @@ BENCHMARKS: Final[tuple[tuple[str, str], ...]] = (
     ("robots", "Robots enforcement: per-dispatch decision cost, parsing, and matching"),
     ("events", "Event dispatch: publish cost by strategy, throughput, and failure containment"),
     ("retry", "Retry of failed fetches: decision cost, backoff registration, and the bound"),
+    ("canonical", "Canonical claims: per-branch decision cost, weighted mix, and the bound"),
 )
 
 #: How long any one benchmark may take before it is abandoned. Generous —

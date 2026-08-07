@@ -1,7 +1,9 @@
 """Status surface.
 
-Currently exposes ring visualization for debugging; node liveness and
-frontier depth join it in later milestones via the ``StatusReporter`` port.
+Exposes ring visualization for debugging. Node liveness and frontier depth
+are reported through the operational endpoints in
+``infrastructure/observability`` rather than here, since an operator asks for
+them over HTTP and a human asks for the ring on a terminal.
 """
 
 from crawler.presentation.status.ring_visualizer import (

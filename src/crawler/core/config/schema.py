@@ -362,6 +362,7 @@ class HttpConfig:
     max_response_bytes: int
     accept: str
     accept_language: str
+    allow_private_addresses: bool = False
 
     def __post_init__(self) -> None:
         _require(
@@ -584,6 +585,32 @@ class RobotsConfig:
     def denies_when_unreachable(self) -> bool:
         """Whether a host that cannot be asked is treated as forbidding."""
         return self.on_unreachable == ON_UNREACHABLE_DENY
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class CanonicalConfig:
+    """Whether ``<link rel="canonical">`` claims are acted on.
+
+    Attributes:
+        enabled: Whether an honoured claim enters the crawl. **On by
+            default.** The common case — a page naming itself — costs one
+            string comparison and does nothing else, so the feature is free
+            while nothing is claiming anything interesting, and what it buys
+            is reaching the canonical form of a URL that nothing links to
+            directly. Off hands ``CrawlerService`` no policy at all and
+            reproduces the behaviour that shipped before this milestone,
+            where the claim was parsed and recorded and acted on nowhere.
+
+    **One setting, and deliberately only one.** The rule that a claim may
+    only affect URLs on the host that made it is a security boundary, not a
+    preference, so there is no dial that relaxes it — see
+    :class:`~crawler.core.interfaces.CanonicalPolicy` for the threat it
+    closes. An option permitting cross-host claims would be an option that
+    eventually gets set by somebody who wanted better coverage and did not
+    read this far.
+    """
+
+    enabled: bool = True
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -939,6 +966,7 @@ class ApplicationConfig:
         http: Outbound HTTP client settings.
         frontier: Local frontier sizing and fairness.
         robots: Robots Exclusion Protocol enforcement.
+        canonical: Whether canonical URL claims are acted on.
         eventing: Domain-event dispatch and subscribers.
         retry: When a failed fetch is attempted again.
         rate_limiter: Per-domain politeness defaults.
@@ -958,6 +986,7 @@ class ApplicationConfig:
     rate_limiter: RateLimiterConfig
     forwarding: ForwardingConfig
     robots: RobotsConfig = field(default_factory=RobotsConfig)
+    canonical: CanonicalConfig = field(default_factory=CanonicalConfig)
     eventing: EventingConfig = field(default_factory=EventingConfig)
     retry: RetryConfig = field(default_factory=RetryConfig)
     observability: ObservabilityConfig = field(default_factory=ObservabilityConfig)

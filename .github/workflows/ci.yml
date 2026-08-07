@@ -1,0 +1,146 @@
+# Every quality gate the project defines, on every push and pull request.
+#
+# The gates are the same five `scripts/check.sh` runs locally, in the same
+# order, plus two that only make sense in CI: the documentation check and a
+# container build. Running them as separate steps rather than one script is
+# deliberate — a failed run should say *which* gate failed on its summary line,
+# not make someone open the log to find out.
+#
+# Nothing here is allowed to be advisory. A gate that can fail without failing
+# the build is a gate that will be failing six months from now and nobody will
+# have noticed.
+
+name: CI
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+  workflow_dispatch:
+
+# A second push to the same branch cancels the first: the older run is
+# answering a question nobody is asking any more.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  # Pinned so a CI run and a local run install the same resolver. `uv sync
+  # --frozen` then installs exactly what uv.lock records or fails.
+  UV_VERSION: "0.9.5"
+
+jobs:
+  quality:
+    name: Quality gates
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    services:
+      # The tests choose their Redis backend in descending order of fidelity
+      # and prefer a real server when one is reachable. Providing one here
+      # means CI exercises the highest-fidelity path rather than the in-process
+      # fallback a laptop usually gets.
+      redis:
+        image: redis:7.4-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 10
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          version: ${{ env.UV_VERSION }}
+          enable-cache: true
+
+      - name: Install the project
+        # --frozen: install what the lock file says or fail. A CI run that
+        # quietly re-resolved would be testing a dependency set no developer
+        # has.
+        run: uv sync --frozen --all-extras --dev
+
+      - name: Ruff format
+        run: uv run ruff format --check src tests scripts
+
+      - name: Ruff lint
+        run: uv run ruff check src tests scripts
+
+      - name: MyPy (strict)
+        run: uv run mypy
+
+      - name: Pytest with coverage
+        env:
+          CRAWLER_TEST_REDIS_URL: redis://localhost:6379/0
+        # `fail_under` lives in pyproject.toml, so the threshold is one
+        # number in one place rather than a flag here and a comment there.
+        run: uv run pytest --cov --cov-report=term --cov-report=xml
+
+      - name: Upload coverage report
+        # `always()`, because the run that failed its coverage gate is
+        # precisely the one whose report someone needs to read.
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: coverage
+          path: coverage.xml
+          if-no-files-found: warn
+
+      - name: Documentation accuracy
+        # Verifies the documented counts, event categories, configuration
+        # coverage, version, and cross-links still match the repository. The
+        # one gate that catches a class of error no test can.
+        run: uv run python scripts/check_docs.py
+
+  container:
+    name: Container build
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Build the image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: false
+          load: true
+          tags: distributed-web-crawler:ci
+          build-args: |
+            VERSION=${{ github.ref_name }}
+            VCS_REF=${{ github.sha }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: The image runs, reports its version, and is not root
+        # A build that succeeds and produces an image that cannot start is a
+        # build that has told you nothing. These three answer the questions
+        # the Dockerfile makes claims about.
+        # The `-u` goes *after* the image name: anything before it is parsed
+        # by `docker run` itself, which turns the uid assertion into a
+        # comparison against an error message — a check that passes whatever
+        # the image does.
+        run: |
+          set -euo pipefail
+          docker run --rm distributed-web-crawler:ci --version
+          docker run --rm distributed-web-crawler:ci --help > /dev/null
+          uid="$(docker run --rm --entrypoint id distributed-web-crawler:ci -u)"
+          echo "image runs as uid ${uid}"
+          test "${uid}" = "10001"
+
+      - name: Configuration loads inside the image
+        # `check-config` exits non-zero on configuration it cannot load, so
+        # this catches an image whose environment defaults contradict the
+        # schema — a failure mode that no test outside a container can see.
+        run: docker run --rm distributed-web-crawler:ci check-config

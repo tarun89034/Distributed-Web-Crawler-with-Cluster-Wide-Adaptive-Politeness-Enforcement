@@ -85,6 +85,7 @@ class ConfigurationDiagnostics:
             *self._forwarding_findings(),
             *self._rate_findings(),
             *self._robots_findings(),
+            *self._canonical_findings(),
             *self._eventing_findings(),
             *self._retry_findings(),
             *self._durability_findings(),
@@ -114,6 +115,7 @@ class ConfigurationDiagnostics:
             ("http", config.http),
             ("frontier", config.frontier),
             ("robots", config.robots),
+            ("canonical", config.canonical),
             ("eventing", config.eventing),
             ("retry", config.retry),
             ("rate_limiter", config.rate_limiter),
@@ -397,6 +399,40 @@ class ConfigurationDiagnostics:
                 )
             )
         return findings
+
+    def _canonical_findings(self) -> list[OperationalCheck]:
+        """Report what canonical handling will do, in one line.
+
+        There is only one setting and no way to configure it wrongly — the
+        rule a claim is judged against is a security boundary rather than a
+        dial — so this reports rather than warns. Switching it off loses
+        coverage and risks nothing, which is the opposite of switching robots
+        enforcement off, and the two are worded so an operator reading both
+        can tell which is which.
+        """
+        if not self._config.canonical.enabled:
+            return [
+                OperationalCheck(
+                    name="canonical",
+                    status=CheckStatus.PASSED,
+                    detail=(
+                        "canonical URL claims are recorded and acted on nowhere; a page's "
+                        "declared canonical form will not be crawled unless something links to it"
+                    ),
+                    critical=False,
+                )
+            ]
+        return [
+            OperationalCheck(
+                name="canonical",
+                status=CheckStatus.PASSED,
+                detail=(
+                    "canonical URL claims are honoured only when they name the host that made "
+                    "them; a cross-host claim is refused and counted"
+                ),
+                critical=False,
+            )
+        ]
 
     def _robots_findings(self) -> list[OperationalCheck]:
         """Check the robots settings against what they will actually do."""

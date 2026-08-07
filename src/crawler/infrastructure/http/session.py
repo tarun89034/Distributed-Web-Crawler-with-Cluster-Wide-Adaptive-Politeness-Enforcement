@@ -13,6 +13,7 @@ import aiohttp
 
 from crawler.core.config import CrawlerConfig, HttpConfig
 from crawler.core.logging import get_logger
+from crawler.infrastructure.http.address_guard import AddressGuard, build_resolver
 
 _logger = get_logger(__name__)
 
@@ -81,9 +82,17 @@ class HttpSessionProvider:
         """Build a provider with its own pool, sized and timed by config."""
         # Idle connections are kept alive between requests by default, which
         # is the whole point of the pool for a crawler that revisits hosts.
+        #
+        # The resolver is where the SSRF guard lives, and it lives there
+        # rather than in the fetcher for one reason: the connector resolves
+        # *every* hop, so a redirect onto a private address is checked without
+        # anything above having to know redirects happen. `None` is aiohttp's
+        # own default, which is what an opted-out node gets.
+        guard = AddressGuard(allow_private=http.allow_private_addresses)
         connector = aiohttp.TCPConnector(
             limit=http.max_connections,
             limit_per_host=http.max_connections_per_host,
+            resolver=build_resolver(guard),
         )
         timeout = aiohttp.ClientTimeout(
             total=http.total_timeout_seconds,
@@ -106,6 +115,7 @@ class HttpSessionProvider:
                 "max_connections": http.max_connections,
                 "max_connections_per_host": http.max_connections_per_host,
                 "total_timeout_seconds": http.total_timeout_seconds,
+                "address_guard": "enabled" if guard.enabled else "disabled",
             },
         )
         return cls(session)

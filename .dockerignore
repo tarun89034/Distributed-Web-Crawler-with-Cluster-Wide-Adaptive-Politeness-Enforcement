@@ -1,0 +1,49 @@
+# Everything the build does not need. Two reasons to keep this tight: a
+# smaller context is a faster build, and anything sent to the daemon can end
+# up in an image layer by accident.
+
+# Version control
+.git/
+.gitignore
+.gitattributes
+
+# Python build and cache artefacts
+__pycache__/
+*.py[cod]
+*.egg-info/
+dist/
+build/
+
+# Local environments — the image builds its own, and copying a host venv in
+# would ship Windows or macOS binaries into a Linux image.
+.venv/
+venv/
+
+# Tooling caches
+.mypy_cache/
+.ruff_cache/
+.pytest_cache/
+
+# Tests, benchmarks, and docs are not part of the runtime image. They are run
+# in CI against the repository, not against the container.
+tests/
+scripts/
+docs/
+
+# Editors and local agent settings
+.idea/
+.vscode/
+.claude/
+*.swp
+
+# Container and CI definitions do not belong in the context they describe
+Dockerfile
+.dockerignore
+docker-compose.yml
+.github/
+
+# Local operational data
+*.db
+*.db-wal
+*.db-shm
+*.log

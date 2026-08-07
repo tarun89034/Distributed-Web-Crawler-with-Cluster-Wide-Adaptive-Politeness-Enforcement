@@ -11,9 +11,10 @@ That is what lets durability be a deployment decision rather than a code path
 — nothing above this file learns which one it was given.
 
 Distinct from :class:`~crawler.core.interfaces.FrontierRepository`, which
-describes a *domain-partitioned* store and has no implementation. Persistence
-arrived through this port instead, since what needed to survive was the
-dispatch queue rather than a per-domain index.
+describes a *domain-partitioned* store, is reserved for future extension, and
+is intentionally unimplemented. Persistence arrived through this port instead,
+since what needed to survive was the dispatch queue rather than a per-domain
+index.
 """
 
 from collections.abc import Sequence

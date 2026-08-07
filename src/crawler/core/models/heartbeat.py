@@ -22,7 +22,7 @@ class Heartbeat:
     judgement about whether this node is healthy — a node that is failing in
     every way that matters can still publish a well-formed heartbeat.
     Deciding what a heartbeat's presence or absence means belongs to failure
-    detection, which is a later milestone.
+    detection, and to nothing here.
 
     Attributes:
         node_id: The node that emitted the heartbeat.

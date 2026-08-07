@@ -72,6 +72,7 @@ CRAWLER_REDIS_HOST=localhost uv run python scripts/benchmark_redis.py
 | `robots` | What does obeying `robots.txt` cost on the dispatch path? |
 | `events` | What does publishing a domain event cost, by dispatch strategy? |
 | `retry` | What does a retry decision cost, and how bounded is a dead host? |
+| `canonical` | What does judging a canonical claim cost, and how much can one page introduce? |
 
 ## Reading the results
 
@@ -122,6 +123,7 @@ Measured on one machine; treat them as shape rather than as promises.
 | Event publish, queued (enqueue only) | 0.29 µs |
 | Transient-status check (every response) | 0.10 µs |
 | Retry decision (failures only) | 0.92 µs |
+| Canonical claim, weighted as the web is | 9.1 µs |
 
 Everything a crawler does per URL is microseconds and local. Nothing on this
 path touches Redis, which is the property that lets a node keep crawling
@@ -155,6 +157,11 @@ through a coordination outage.
 | Register a retry backoff | 0.79 µs |
 | Gate check, backoff outstanding | 0.27 µs — an outstanding deadline returns before the bucket |
 | Cost of a permanently dead host | 3 requests / 2.5 s at the default budget; 10 / 171 s at `max_attempts=10` |
+| Canonical decision, page names itself | 8.9 µs — the branch almost every page takes |
+| Canonical decision, same host | 12.5 µs |
+| Canonical decision, cross host | 13.7 µs, log record excluded |
+| Canonical rejection, log record included | 54 µs — the write, not the comparison |
+| URLs one page can introduce | 50 via links, at most 1 via a canonical, 0 across hosts |
 | Observation | 0.10 ms at 100 nodes, 0.90 ms at 1,000 |
 
 ### Cluster operations
@@ -253,3 +260,28 @@ hide. The benchmark's useful output is not a timing at all but the **bound** —
 3 requests and 2.5 s of backoff for a permanently dead host at the default
 budget — because that is the figure the feature has to keep finite, and a
 regression in it would be a retry loop rather than a slow retry.
+
+Canonical handling produced one figure worth reading twice, and it is not the
+decision cost. The first version of the benchmark reported **61 µs** for a
+cross-host claim against 11 µs for a same-host one, which read as though
+refusing a claim were five times more expensive than accepting it. It is not.
+The rejection branch writes a log record, and the benchmark was timing the
+write. Silencing the adapter's logger for the timed loops put the decision at
+**13.7 µs** and moved the log cost to its own line, at **54 µs per rejection**
+including the record.
+
+Both numbers matter and they answer different questions: what the check costs
+on every page, and what a host emitting cross-host claims in volume costs. The
+first version answered neither and looked like it answered both, which is
+worth remembering as the shape a misleading benchmark takes — not a wrong
+number, but a right number labelled as something else.
+
+The per-page figure is **9.1 µs** at a realistic mix, because the overwhelming
+majority of claims are a page naming itself and that is the cheapest branch.
+Against a fetch measured in tens of milliseconds, canonical handling is
+roughly a ten-thousandth of the work of retrieving the page it applies to.
+
+As with retrying, the benchmark's most useful output is a **bound** rather
+than a timing: one page can introduce at most one URL through a canonical
+claim, and zero across hosts. A page's fifty links are the wider channel by a
+factor of fifty, and the crawler already accepts those by design.

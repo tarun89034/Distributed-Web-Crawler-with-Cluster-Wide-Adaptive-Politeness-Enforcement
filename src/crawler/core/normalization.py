@@ -1,8 +1,8 @@
 """URL normalisation.
 
 Normalisation decides when two URL strings name the *same* resource. It runs
-before a URL enters the pipeline, so ownership, queueing, and (in a later
-milestone) duplicate detection all operate on one canonical form.
+before a URL enters the pipeline, so ownership, queueing, duplicate detection,
+and canonical-claim comparison all operate on one canonical form.
 
 The rules below are deliberately conservative. Every transformation applied
 here is one that cannot change which resource is addressed; anything that
@@ -36,9 +36,11 @@ Deliberately not done
 ---------------------
 - **Trailing slashes elsewhere are untouched.** ``/a`` and ``/a/`` are
   frequently *different* resources; collapsing them would drop pages.
-- **Dot segments are not resolved.** ``/a/../b`` is left as written. This
-  belongs with duplicate detection in the Bloom-filter milestone, where the
-  cost of a mistake is measurable.
+- **Dot segments are not resolved.** ``/a/../b`` is left as written. Resolving
+  them is a rewrite that can change which resource is addressed on servers
+  that treat the path literally, and the two forms are already reconciled
+  where it is safe to do so: ``urljoin`` resolves them when a relative link is
+  made absolute during parsing.
 - **No case folding of the path.** Paths are case-sensitive on most servers.
 - **No percent-encoding normalisation.** Re-encoding can change meaning for
   servers that decode loosely.

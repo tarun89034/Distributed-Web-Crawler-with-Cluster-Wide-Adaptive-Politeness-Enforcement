@@ -109,6 +109,23 @@ precisely the alarming case.
 | `crawler_pages_robots_denied_total` | counter | Dispatched URLs never requested, because `robots.txt` forbids them |
 | `crawler_pages_nofollow_total` | counter | Pages whose links were withheld on the page's own instruction |
 | `crawler_pages_noindex_total` | counter | Pages declaring `noindex`. Recorded only — there is no index |
+| `crawler_canonical_honoured_total` | counter | Canonical claims believed: a page named another URL on its own host |
+| `crawler_canonical_placed_total` | counter | Of those, the ones that queued a URL |
+| `crawler_canonical_rejected_total` | counter | Claims refused for naming a host the page does not serve |
+| `crawler_canonical_self_referential_total` | counter | Claims naming the page itself. The ordinary case |
+
+**`crawler_canonical_rejected_total` is the security counter.** Every refusal
+has one cause — a page claiming a URL on a host it does not serve — and the
+crawler refuses it because honouring such a claim would let one page bar
+arbitrary URLs from the crawl permanently. A steady trickle is unremarkable:
+syndicated content and misconfigured CDNs both produce cross-host canonicals
+honestly. A *single host* driving it upward is worth looking at, and the
+`CanonicalRejected` event carries the URL that was claimed, which a counter
+cannot.
+
+`canonical_placed_total` being lower than `canonical_honoured_total` is normal
+rather than a fault: it means the named URL had been seen already, which is
+what happens on a site the crawler has worked through.
 
 `rate(crawler_crawl_idle_iterations_total[5m])` climbing towards
 `rate(crawler_crawl_iterations_total[5m])` means the node has caught up with
@@ -447,6 +464,8 @@ Five settings, all optional, and the defaults are the ones to run with.
 | `CRAWLER_ROBOTS_CACHE_SIZE` | `4096` | Origins held at once, LRU past it |
 | `CRAWLER_ROBOTS_MAX_BYTES` | `524288` | How much of a `robots.txt` is read |
 | `CRAWLER_ROBOTS_ON_UNREACHABLE` | `deny` | What a `5xx` or unanswered request means |
+| `CRAWLER_CANONICAL_ENABLED` | `true` | Whether `<link rel="canonical">` claims are acted on |
+| `CRAWLER_HTTP_ALLOW_PRIVATE_ADDRESSES` | `false` | Whether non-public addresses may be connected to. A security boundary — see [Deployment](Deployment.md#network-egress) |
 
 The TTL does two jobs, and the second is the one to size for. It caps how
 often a host is asked for its rules — and, because an unreachable result is

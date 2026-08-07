@@ -58,6 +58,23 @@ class ResponseTooLargeError(NetworkError):
     """
 
 
+class BlockedAddressError(NetworkError):
+    """Raised when a request would reach an address the crawler must not.
+
+    Loopback, private, link-local, multicast, unspecified, and unique-local
+    addresses are refused by default. The crawl frontier is filled from
+    attacker-influenced page content, so without this a single published link
+    turns the crawler into a proxy onto the network it runs in — reaching a
+    cloud metadata endpoint, a sibling container, or its own coordination
+    store.
+
+    A ``NetworkError`` because it ends a fetch, and **permanent** rather than
+    transient: the address a name resolves to is not a statement about this
+    moment, and retrying it would spend the whole budget reaching the same
+    refusal.
+    """
+
+
 class ForwardingError(NetworkError):
     """Raised when an envelope could not be handed to its owning node.
 

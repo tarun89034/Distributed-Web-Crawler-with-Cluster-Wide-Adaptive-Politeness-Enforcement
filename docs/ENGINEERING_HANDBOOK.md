@@ -234,7 +234,27 @@ Implemented:
 
 ✓ Automatic Recovery
 
-Remaining work focuses on production readiness, operational tooling, deployment guidance, benchmarking, and validation rather than introducing additional crawler capabilities.
+✓ Crawl Loop Orchestration
+
+✓ Frontier Durability & Crash Recovery
+
+✓ Robots Exclusion Enforcement
+
+✓ Event Dispatch & Subscribers
+
+✓ Retry of Failed Fetches
+
+✓ Canonical URL Handling
+
+✓ Production Readiness (container, CI, release process)
+
+All planned crawler capabilities are implemented. The authoritative record of
+what exists is `docs/CURRENT_PROJECT_STATE.md`; this chapter records the
+architectural shape rather than the progress.
+
+Future work strengthens the existing architecture — scalability, reliability,
+observability, developer experience — rather than introducing additional
+crawler capabilities.
 
 ---
 
@@ -957,18 +977,29 @@ The major subsystems are:
 
 - Configuration
 - Ownership Resolution
-- Frontier Management
+- Frontier Management (in-memory or journalled, behind one port)
 - Scheduling
 - Politeness Control
 - Adaptive Rate Control
 - HTTP Fetching
 - HTML Parsing
 - URL Deduplication
+- Robots Policy
+- Canonical Policy
+- Retry Policy
 - Distributed Forwarding
 - Membership Monitoring
 - Failure Detection
 - Recovery Coordination
+- Event Dispatch
 - Observability
+
+Three of these are *policies* — Robots, Canonical, Retry — and they share a
+shape worth naming. Each answers exactly one question about one input, holds
+no crawl state, and is consulted by the orchestrator rather than consulting
+it. Robots answers *may this be fetched?*; Canonical answers *may this claim
+be believed?*; Retry answers *should this be attempted again, and when?*.
+None of them acts on its own answer.
 
 Each subsystem evolves independently.
 
@@ -1236,10 +1267,12 @@ distributed-web-crawler/
 
 ├── src/
 ├── tests/
-├── benchmarks/
 ├── scripts/
 ├── docs/
-├── configs/
+├── deploy/
+├── .github/workflows/
+├── Dockerfile
+├── docker-compose.yml
 └── pyproject.toml
 ```
 
@@ -1385,101 +1418,87 @@ No other package should manually instantiate infrastructure.
 
 # tests/
 
-The test suite mirrors the production architecture.
+The test suite is **flat**, one module per subsystem, with shared fixtures in
+`conftest.py` and per-subsystem builders in `*_support.py` modules.
 
 ```
 tests/
 
-core/
+test_<subsystem>.py     one module per subsystem
 
-application/
+*_support.py            builders and fakes shared across modules
 
-infrastructure/
+conftest.py             fixtures, including Redis backend selection
 
-integration/
-
-performance/
+golden/                 recorded outputs asserted against
 ```
 
-Each subsystem owns its own tests.
+A flat layout was chosen over a mirror of `src/` because a test module is
+named for the *behaviour* it protects rather than the file that implements it,
+and several modules deliberately span layers — `test_pipeline.py` drives a
+whole crawl iteration through real services. Nesting would have implied an
+ownership those modules do not have.
 
-Integration tests validate collaboration between subsystems.
-
-Performance tests validate scalability.
-
-Architecture tests validate dependency rules.
-
----
-
-# benchmarks/
-
-Contains repeatable benchmark programs.
-
-Benchmarks measure:
-
-- throughput
-- latency
-- scalability
-- memory usage
-
-Benchmarks are deterministic whenever practical.
-
-Benchmark code must never become part of production code.
+Unit, integration, and architecture tests live side by side in the module that
+owns the behaviour. Architecture tests — dependency direction, forbidden
+imports, AST guards over specific source files — are grouped in the module of
+the boundary they protect, so a contributor breaking a rule reads about it
+next to the code that relies on it.
 
 ---
 
 # scripts/
 
-Contains operational tooling.
+Contains engineering tooling: quality-gate runners, the documentation checker,
+the golden-file renderer, and the benchmark programs.
 
-Examples include:
+Benchmarks live here rather than in a top-level `benchmarks/` directory
+because they are development tools that measure a machine, and keeping one
+directory for "programs an engineer runs by hand" avoids a second convention
+for the same thing. They are named `benchmark_*.py` and are runnable together
+via `run_benchmarks.py`.
 
-- validation
-- benchmark runners
-- local development utilities
-- deployment helpers
+Benchmarks measure throughput, latency, scalability, and memory usage, are
+deterministic whenever practical, and are excluded from the distributed
+package. Benchmark code must never become part of production code.
 
-Scripts should automate engineering workflows rather than business logic.
+Scripts automate engineering workflows rather than business logic.
 
 ---
 
 # docs/
 
-Contains permanent engineering documentation.
-
-Suggested structure:
+Contains permanent engineering documentation. Every file is Markdown; there
+are no subdirectories, so a cross-reference is always a sibling link.
 
 ```
 docs/
 
-Engineering-Continuation-and-Architecture-Handoff.md
-
-Architecture.md
-
-Deployment.md
-
-Operations.md
-
-Benchmarks.md
-
-Runbooks/
-
-ADR/
-
-Diagrams/
+PRD.md                       product requirements
+ENGINEERING_HANDBOOK.md      this document — architecture and its rationale
+CURRENT_PROJECT_STATE.md     authoritative implementation status
+ARCHITECTURE_OVERVIEW.md     the diagrams, in one place
+Architecture.md              why each subsystem is built the way it is
+Overview.md                  what there is, and how it fits together
+Deployment.md                getting a cluster running
+Operations.md                metrics, alerts, routine work
+Runbooks.md                  one section per fault
+FailureRecovery.md           what happens when a node dies
+Benchmarks.md                what is measured, and how to read it
+Release.md                   release checklist and versioning policy
+REPOSITORY_STATISTICS.md     generated — never edited by hand
+FINAL_PROJECT_SUMMARY.md     the project, summarised
+SESSION_HANDOFF_M<n>.md      exactly one exists; each milestone replaces it
 ```
 
-Documentation should evolve alongside architecture.
+Documentation should evolve alongside architecture. `scripts/check_docs.py`
+is the gate that fails the build when it has not.
 
----
-
-# configs/
-
-Contains example configurations.
-
-Configuration examples should remain environment-independent whenever possible.
-
-Secrets never belong inside the repository.
+**Configuration examples are not kept as files.** Every setting is an
+environment variable with a documented default, the full reference lives in
+`README.md` and `docs/Operations.md`, and `docker-compose.yml` is the worked
+example. A `configs/` directory holding sample files would be a fourth place
+for a default to be wrong. Secrets never belong inside the repository.
 
 ---
 
@@ -5655,9 +5674,8 @@ distributed-web-crawler/
 │   ├── infrastructure/
 │   └── bootstrap/
 ├── tests/
-├── benchmarks/
-├── scripts/
-└── configs/
+├── scripts/          quality gates, doc checker, benchmarks
+└── deploy/
 ```
 
 ---

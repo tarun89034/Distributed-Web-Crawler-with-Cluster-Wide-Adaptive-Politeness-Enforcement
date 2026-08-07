@@ -134,9 +134,9 @@ class BeautifulSoupParser:
     def _extract_links(self, soup: BeautifulSoup, base: str) -> tuple[URL, ...]:
         """Return every usable ``<a href>`` target, in document order.
 
-        Duplicates are kept: removing them is deduplication, which belongs
-        to a later milestone and has to work across pages rather than within
-        one.
+        Duplicates are kept: removing them is a separate decision, taken in
+        the application layer, and it has to work across pages rather than
+        within one.
         """
         found: list[URL] = []
         for anchor in soup.find_all("a", href=True):

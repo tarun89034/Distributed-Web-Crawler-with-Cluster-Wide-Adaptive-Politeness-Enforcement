@@ -15,7 +15,19 @@ build/
 
 # uv — note: uv.lock is committed on purpose, do not add it here.
 
-# Editors
+# Editors and local agent settings
 .idea/
 .vscode/
+.claude/
 *.swp
+
+# Local operational data a run leaves behind
+*.db
+*.db-wal
+*.db-shm
+
+# Coverage output
+.coverage
+.coverage.*
+coverage.xml
+htmlcov/

@@ -1,3 +1,20 @@
+# Normalise line endings on commit, and let each platform check out what it
+# expects — except where a file's endings are load-bearing.
+* text=auto
+
 # Golden files are compared byte-for-byte; keep their endings stable on every
 # platform so a Windows checkout does not rewrite them to CRLF.
 tests/golden/*.txt text eol=lf
+
+# Anything a Linux shell or a container executes. A shell script checked out
+# with CRLF fails with `bad interpreter: /bin/sh^M`, which is a confusing way
+# to discover that a repository was cloned on Windows and then run somewhere
+# else — a CI image, a container, WSL.
+*.sh text eol=lf
+Dockerfile text eol=lf
+.dockerignore text eol=lf
+
+# Read by tools that are not always tolerant of CRLF, and diffed across
+# platforms often enough that stable endings are worth pinning.
+*.yml text eol=lf
+*.yaml text eol=lf

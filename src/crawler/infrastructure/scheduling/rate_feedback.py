@@ -15,6 +15,7 @@ from typing import Final, final
 from crawler.core.clock import Clock, system_clock
 from crawler.core.domain import RateOutcome
 from crawler.core.exceptions import (
+    BlockedAddressError,
     FetchTimeoutError,
     NetworkError,
     ResponseTooLargeError,
@@ -251,9 +252,10 @@ def _outcome_for_error(error: NetworkError) -> RateOutcome:
     """
     if isinstance(error, FetchTimeoutError):
         return RateOutcome.TIMEOUT
-    if isinstance(error, ResponseTooLargeError | TooManyRedirectsError):
-        # The crawler's own limits. Real failures, but not the site's fault
-        # and not evidence about its capacity.
+    if isinstance(error, ResponseTooLargeError | TooManyRedirectsError | BlockedAddressError):
+        # The crawler's own limits and refusals. Real failures, but not the
+        # site's fault and not evidence about its capacity — slowing down
+        # because this crawler declined to connect would be nonsense.
         return RateOutcome.CLIENT_ERROR
     return RateOutcome.SERVER_ERROR
 

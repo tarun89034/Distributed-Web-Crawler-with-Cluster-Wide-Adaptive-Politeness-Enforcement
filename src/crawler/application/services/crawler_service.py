@@ -33,6 +33,8 @@ from crawler.core.clock import Clock, system_clock
 from crawler.core.config import CrawlerConfig
 from crawler.core.domain import CrawlStatus, RobotsDirective
 from crawler.core.events import (
+    CanonicalHonoured,
+    CanonicalRejected,
     DomainEvent,
     FetchCompleted,
     FetchFailed,
@@ -45,6 +47,7 @@ from crawler.core.events import (
 )
 from crawler.core.exceptions import CrawlerError, FrontierFullError, NetworkError
 from crawler.core.interfaces import (
+    CanonicalPolicy,
     CrawlDelaySink,
     EventPublisher,
     Fetcher,
@@ -57,6 +60,7 @@ from crawler.core.interfaces import (
 from crawler.core.logging import get_logger
 from crawler.core.models import (
     REASON_EXHAUSTED,
+    CanonicalVerdict,
     CrawlOutcome,
     FetchContext,
     FetchFailure,
@@ -143,9 +147,20 @@ class CrawlerService:
     will parse identically next time; a routing failure is not, because the
     page was already crawled and only its discoveries were lost; and a robots
     denial is not, because nothing failed.
+
+    **A canonical claim is placed like a link, and this service compares no
+    hosts.** Whether ``<link rel="canonical">`` may be believed is
+    :class:`CanonicalPolicy`'s answer; all this service does is ask, and then
+    put an honoured claim through the same three calls every discovered link
+    goes through — deduplicate, route, place. There is no path from a
+    canonical claim to the frontier that does not pass through deduplication,
+    which is what makes a claim harmless to the crawl's termination and what
+    stops two pages naming each other from spinning. A guard over this file's
+    AST fails the build if it ever reads ``.host``.
     """
 
     __slots__ = (
+        "_canonical",
         "_clock",
         "_config",
         "_crawl_delay",
@@ -175,6 +190,7 @@ class CrawlerService:
         rate_feedback: RateFeedbackReporter | None = None,
         robots: RobotsPolicy | None = None,
         crawl_delay: CrawlDelaySink | None = None,
+        canonical: CanonicalPolicy | None = None,
         retry: RetryPolicy | None = None,
         retry_backoff: RetryBackoffSink | None = None,
         events: EventPublisher | None = None,
@@ -212,6 +228,15 @@ class CrawlerService:
                 two are different acts: one decides *whether*, the other
                 records *how often*, and enforcing the second is the politeness
                 controller's job rather than this service's or the policy's.
+            canonical: Decides whether a page's ``<link rel="canonical">``
+                claim may be believed. ``None`` — the
+                ``CRAWLER_CANONICAL_ENABLED=false`` wiring — records the claim
+                and acts on it nowhere, which is what shipped before this
+                milestone. The absent-collaborator pattern once more, and it
+                matters more here than elsewhere: a policy object that could
+                be replaced with a permissive one would be a security boundary
+                with a bypass, whereas an absent one simply removes the
+                feature.
             retry: Decides whether a failed fetch is attempted again, and
                 after how long. ``None`` — the ``CRAWLER_RETRY_ENABLED=false``
                 wiring — is a node that reports a failure and requeues
@@ -244,6 +269,7 @@ class CrawlerService:
         self._rate_feedback = rate_feedback
         self._robots = robots
         self._crawl_delay = crawl_delay
+        self._canonical = canonical
         self._retry = retry
         self._retry_backoff = retry_backoff
         self._events = events
@@ -795,6 +821,14 @@ class CrawlerService:
         layer orchestrates. Putting the same three lines in
         ``BeautifulSoupParser`` would make a document reader start deciding
         what gets crawled.
+
+        The page's canonical claim is evaluated here too, and **``nofollow``
+        withholds it along with the links**. A canonical is an identity claim
+        rather than a link the page invites the crawler to follow, so an
+        argument exists for treating the two differently — but a page that has
+        asked for none of its outbound references to be taken up, and is then
+        taken up on one of them, has had a directive leak. Leak-free is worth
+        more than the distinction.
         """
         depth = entry.depth + 1
         follow = RobotsDirective.NOFOLLOW not in parsed.meta_robots
@@ -803,6 +837,8 @@ class CrawlerService:
         beyond_depth = parsed.link_count - len(candidates)
         if not follow and parsed.link_count:
             self._announce_withheld(parsed)
+
+        verdict = self._evaluate_canonical(parsed) if follow else None
 
         try:
             accepted = await self._deduplication.filter_new(candidates)
@@ -833,9 +869,19 @@ class CrawlerService:
                 dropped_links=parsed.link_count,
                 nofollow=not follow,
                 noindex=noindex,
+                canonical_url=verdict.declared_url if verdict is not None else None,
+                canonical_outcome=verdict.outcome if verdict is not None else None,
                 failure_reason=f"{type(error).__name__}: {error.message}",
                 attempt=entry.attempt,
             )
+
+        # The canonical is placed before the links, and separately from them.
+        # Before, because a page's statement about its own address is the more
+        # useful discovery of the two. Separately, because folding it into
+        # `accepted` would let `accepted_links` exceed `discovered_links` and
+        # break the narrowing the counters promise: the parser found the links,
+        # and it did not find this.
+        canonical_placed = await self._place_canonical(verdict, entry, depth=depth)
 
         # Links past the depth limit were discovered and deliberately not
         # placed, which is what `dropped_links` counts, so they start the
@@ -863,12 +909,160 @@ class CrawlerService:
             dropped_links=beyond_depth + unplaced,
             nofollow=not follow,
             noindex=noindex,
+            canonical_url=verdict.declared_url if verdict is not None else None,
+            canonical_outcome=verdict.outcome if verdict is not None else None,
+            canonical_placed=canonical_placed,
             failure_reason=(
                 f"{unplaced} of {len(accepted)} new link(s) could not be placed"
                 if unplaced
                 else None
             ),
             attempt=entry.attempt,
+        )
+
+    def _evaluate_canonical(self, parsed: ParseResult) -> CanonicalVerdict | None:
+        """Ask what this page's canonical claim may do, and record the answer.
+
+        ``None`` when there is no policy or the page declared no canonical —
+        the two are different facts about the node and the page, and neither
+        produces anything to place, so the caller treats them alike.
+
+        A self-referential claim is answered and then passes in silence. It is
+        what most pages that carry the tag declare, and an event per page
+        saying so would cost the stream its signal.
+
+        **A claim the policy cannot judge is discarded, not raised.** The
+        declared URL is page content, and page content is the one input to
+        this service that an attacker writes. A malformed one must cost the
+        claim and nothing else: the page was fetched successfully and its
+        links are about to be placed, and letting a stray tag end the
+        iteration would hand any site a way to stop a page being crawled by
+        publishing something unparseable.
+
+        The shipped parser normalises what it extracts and drops what will not
+        normalise, so this is unreachable through it. ``Parser`` is a port,
+        the contract does not require that, and a boundary that holds only
+        because of the implementation behind it is not a boundary.
+        """
+        if self._canonical is None or parsed.canonical_url is None:
+            return None
+
+        try:
+            verdict = self._canonical.evaluate(
+                source_url=parsed.source_url, declared_url=parsed.canonical_url
+            )
+        except CrawlerError as error:
+            _logger.warning(
+                "canonical claim could not be evaluated; ignoring it",
+                extra={
+                    "url": parsed.source_url.value,
+                    "declared_url": parsed.canonical_url.value,
+                    "error": type(error).__name__,
+                    "detail": error.message,
+                },
+            )
+            return None
+
+        if verdict.honoured:
+            self._announce_canonical_honoured(verdict)
+        elif verdict.rejected:
+            self._announce_canonical_rejected(verdict)
+        return verdict
+
+    async def _place_canonical(
+        self, verdict: CanonicalVerdict | None, entry: QueueEntry, *, depth: int
+    ) -> bool:
+        """Place an honoured canonical as an ordinary discovery. Report whether it landed.
+
+        The URL goes through deduplication and routing exactly as a link does,
+        and for the same reason it must: a canonical that skipped the filter
+        would let two pages naming each other be placed forever, and one that
+        skipped routing would put work on a node that does not own it. Because
+        the claim is same-host by the time it arrives here, ownership resolves
+        to whoever owns the page that made it — so this never forwards, and
+        that is a consequence of the rule rather than an assumption made here.
+
+        A canonical already seen is not an error and not a placement: the
+        crawler had it, which is the outcome the claim was hoping for.
+
+        **The depth limit applies, through the same call the links use.** Not
+        a similar check — :meth:`_within_depth`, the one function that knows
+        what ``max_depth`` means, so the two can never drift into disagreeing.
+        Without it a canonical is a hole in the bound: each claim is placed at
+        ``depth + 1`` unchecked, the page it names is fetched, and *its* claim
+        is placed unchecked in turn, so a chain of pages naming one another
+        walks past any configured depth for as long as the URLs are distinct.
+        An operator who set ``CRAWLER_MAX_DEPTH`` to bound a crawl would not
+        get a bounded crawl, and the site deciding how far to walk would be
+        the site being crawled.
+        """
+        url = verdict.canonical_url if verdict is not None else None
+        if url is None:
+            return False
+        if not self._within_depth((url,), depth):
+            _logger.debug(
+                "canonical url is past the depth limit; not placed",
+                extra={"url": entry.url.value, "canonical_url": url.value, "depth": depth},
+            )
+            return False
+
+        try:
+            accepted = await self._deduplication.filter_new((url,))
+        except CrawlerError as error:
+            # Contained rather than raised, and deliberately not promoted to a
+            # ROUTING_FAILED outcome: the page's own links were placed a
+            # moment ago through the same service, so a failure here is a
+            # blip that cost one URL rather than evidence about the page.
+            _logger.warning(
+                "deduplication unavailable; canonical url was not placed",
+                extra={
+                    "url": entry.url.value,
+                    "canonical_url": url.value,
+                    "error": type(error).__name__,
+                    "detail": error.message,
+                },
+            )
+            return False
+
+        if not accepted:
+            return False
+        return await self._place(accepted[0], depth=depth, parent=entry.url) is _Placement.LOCAL
+
+    def _announce_canonical_honoured(self, verdict: CanonicalVerdict) -> None:
+        """Record that a page's claim about its own address was believed."""
+        event = CanonicalHonoured(source_url=verdict.source_url, canonical_url=verdict.declared_url)
+        self._publish(event)
+        _logger.debug(
+            "canonical claim honoured",
+            extra=_describe(
+                event,
+                url=verdict.source_url.value,
+                canonical_url=verdict.declared_url.value,
+                reason=verdict.reason,
+            ),
+        )
+
+    def _announce_canonical_rejected(self, verdict: CanonicalVerdict) -> None:
+        """Record that a page claimed a URL on a host it does not serve.
+
+        Logged at INFO rather than DEBUG. This is the security boundary doing
+        its job, and an operator who has never seen one of these has no way to
+        know the boundary is there.
+        """
+        event = CanonicalRejected(
+            source_url=verdict.source_url,
+            declared_url=verdict.declared_url,
+            reason=verdict.reason,
+        )
+        self._publish(event)
+        _logger.info(
+            "canonical claim rejected",
+            extra=_describe(
+                event,
+                url=verdict.source_url.value,
+                declared_url=verdict.declared_url.value,
+                reason=verdict.reason,
+            ),
         )
 
     def _announce_withheld(self, parsed: ParseResult) -> None:
@@ -908,8 +1102,10 @@ class CrawlerService:
         except FrontierFullError:
             # Backpressure, not a fault: this node is already holding as much
             # work as it agreed to. The URL has been recorded as seen, so it
-            # will not come back — the documented cost of a bounded in-memory
-            # frontier, and what the durable-frontier milestone removes.
+            # will not come back — the documented cost of a *bounded* frontier,
+            # which durability does not change: `DurableFrontier` delegates
+            # capacity to the `LocalFrontier` it holds, so a full frontier
+            # drops either way. Raising the bound is the only thing that helps.
             _logger.warning(
                 "frontier full; discovered url dropped",
                 extra={"url": url.value, "depth": depth, "parent": parent.value},

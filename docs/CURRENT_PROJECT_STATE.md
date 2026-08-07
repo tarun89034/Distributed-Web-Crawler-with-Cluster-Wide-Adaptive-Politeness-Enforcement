@@ -12,15 +12,21 @@ commit history.
 - Web standards: Complete — `robots.txt` is obeyed
 - Eventing: Complete — published events reach subscribers
 - Fault tolerance: Complete — a transient fetch failure is retried
+- Release readiness: Complete — container, CI, licence, changelog
+- Canonical URLs: Complete — a claim is honoured only on the host that made it
+- Network egress: Complete — non-public addresses are refused by default
 - Handbook: Complete
-- Ready for next milestone.
+- **Feature complete at v1.1.0. No implementation milestones remain.**
 
-The crawler is functionally complete for its documented scope: a node crawls,
-cooperates with peers, recovers from their failures, adapts its rate per
-domain, respects the rules hosts publish, retries what fails transiently,
-reports on itself — through metrics, health checks, and a subscriber-fed event
-stream — and resumes its queue after a restart. What remains is listed under
-[Remaining](#remaining), and neither item is machinery the architecture lacks.
+The crawler is complete for its documented scope: a node crawls, cooperates
+with peers, recovers from their failures, adapts its rate per domain, respects
+the rules hosts publish — `robots.txt`, `Crawl-delay`, `nofollow`, and now
+canonical claims — retries what fails transiently, reports on itself through
+metrics, health checks, and a subscriber-fed event stream, and resumes its
+queue after a restart.
+
+Every roadmap item is delivered. Future work strengthens what exists rather
+than adding capabilities; see [Future direction](#future-direction).
 
 ## Current Architecture
 
@@ -38,18 +44,21 @@ bootstrap/          composition root — the only place objects are wired
 
 | | Count |
 |---|---|
-| Ports (`core.interfaces`) | 28 |
+| Ports (`core.interfaces`) | 29 |
 | Application services | 13, of which 9 publish events |
-| Domain event types | 41 defined — see the breakdown below |
-| Configuration settings | 89 `CRAWLER_*` variables |
-| Source files | 137 in `src/`, 48 in `tests/`, 18 in `scripts/` |
+| Domain event types | 43 defined — see the breakdown below |
+| Configuration settings | 90 `CRAWLER_*` variables |
+| Source files | 141 in `src/`, 50 in `tests/`, 20 in `scripts/` |
 
-**The 41 event types are not all in the same state**, and the distinction
+Generated equivalents of these figures, verified against the source by CI,
+live in [REPOSITORY_STATISTICS.md](REPOSITORY_STATISTICS.md).
+
+**The 43 event types are not all in the same state**, and the distinction
 matters when reading the stream:
 
 | | Count | Where they go |
 |---|---|---|
-| Published | 26 | Through the dispatcher to subscribers, and to a log record sharing the event's id |
+| Published | 28 | Through the dispatcher to subscribers, and to a log record sharing the event's id |
 | Infrastructure-only | 10 | A log record and nothing else — they are constructed inside adapters, and publishing is an application-layer act |
 | Never constructed | 5 | Defined in `core.events` and built nowhere |
 
@@ -66,8 +75,8 @@ membership changes are reported as `NodeAppeared`/`NodeDisappeared` against an
 observed snapshot rather than as join/leave, ownership movement is reported in
 aggregate by `OwnershipRebuilt` because ownership is derived and never
 individually assigned, and rate changes are reported by the specific
-`RateIncreased`/`RateDecreased`. They are dead definitions, and removing them
-is a decision pending rather than an oversight.
+`RateIncreased`/`RateDecreased`. They are dead definitions, retained
+deliberately rather than by oversight — see [Future direction](#future-direction).
 
 Two implementations now exist behind the `Frontier` port — `LocalFrontier`
 (in memory) and `DurableFrontier` (journalled) — and the composition root
@@ -108,8 +117,14 @@ discovered URL ──▶ normalise ──▶ deduplicate ──▶ resolve owner
                                               │          iteration ends  parse
                                        retry decision ◀── no usable        ▼
                                               │           response   discovered URLs
-                                        requeue (attempt+1)              — repeat
+                                        requeue (attempt+1)         + canonical claim
+                                                                          — repeat
 ```
+
+A page's canonical claim rejoins the pipeline at its head, as an ordinary
+discovery, and only after `CanonicalPolicy` has agreed it names the host that
+made it. There is no shorter path: a claim reaches a frontier through
+deduplication and routing or not at all.
 
 The robots check sits *after* the scheduler has consumed an entry and *before*
 the fetcher is called. That is the only point that is simultaneously outside
@@ -296,51 +311,212 @@ At the default budget a permanently dead host costs **3 requests and 2.5 s of
 backoff**; at `max_attempts=10`, 10 requests and 171 s. Finite either way,
 which is the property that separates a retry from a retry loop.
 
-## Remaining
+**M19 — Production Readiness.** No new crawler capability; everything around
+it. A two-stage `Dockerfile` produces a 211 MB non-root image with a health
+check and an exec-form entrypoint, so `docker stop` reaches the Python process
+and the documented four-phase shutdown is the one that actually runs.
+`docker-compose.yml` brings up Redis and one to three nodes, with Prometheus
+behind a profile. GitHub Actions runs every gate on every push, plus a
+container build and smoke test. The project is MIT licensed, has a changelog
+and a release process, and is version **1.0.0** — declared in one place,
+`src/crawler/__init__.py`, which `pyproject.toml` reads.
 
-Roadmap items not yet implemented. Each has a named seam in the existing
-architecture and neither requires a boundary to change.
+`scripts/check_docs.py` is a new quality gate: it reads the documented claims
+and the repository's facts and fails when they disagree. It found four real
+problems on its first run, including a configuration count that had been wrong
+since M18 and eight settings documented nowhere.
 
-| Milestone | Lands in | Consequence today |
-|---|---|---|
-| Canonical URL handling | `application` | `ParseResult.canonical_url` is recorded and unused; what it should mean for deduplication needs its own threat model, since the value is attacker-controlled page content |
-| Deployment tooling | — | No container image or manifest |
+Verifying the compose stack found a **cold-start defect**: a node started with
+seeds against a fresh Redis dropped every seed with `ring is empty`, then
+polled an empty frontier forever while reporting itself healthy. Both
+schedulers run their first tick immediately, but immediately means "when the
+event loop gets round to it", and seeding is the caller's next act.
+`start_cluster_observation()` now publishes one heartbeat and runs one
+observation, awaited, before starting the loops. That was already the
+documented intent of both that method and `_serve`; the code did not await it.
 
-`FrontierRepository` remains defined in `core.interfaces` with no
-implementation and no caller. Durability arrived through the `Frontier` port
-instead, since what needed to survive was the dispatch queue rather than a
-per-domain index; the port is now redundant and is retained pending a decision
-to remove it.
+**M20 — Canonical URL Handling & Repository Finalization.** The last crawler
+capability, and the one deferred four times because it needed a threat model
+before it needed code.
+
+`<link rel="canonical">` is the one input to the crawler that is wholly
+attacker-controlled and asks to be believed. The obvious implementation —
+treat the declared URL as the deduplication key — hands any page the ability
+to record an arbitrary URL as seen; the filter is a cluster-wide Bloom filter
+that **cannot delete**, so one tag would bar one URL from the crawl
+permanently. That is a denial of crawl achievable by publishing a tag, and it
+is why this was built last.
+
+One rule governs the feature, and it is **not configurable**:
+
+> A canonical claim may only affect URLs on the host that made it.
+
+Defensible because a site can already control which of its own URLs are
+crawled — through `robots.txt`, `nofollow`, and redirects — so honouring a
+same-host claim grants no authority it did not have. Honouring a cross-host
+claim would grant authority over someone else's resources to whoever can
+publish a tag. `CRAWLER_CANONICAL_ENABLED=false` removes the feature; nothing
+keeps it and relaxes the boundary, and a test fails the build if
+`CanonicalConfig` grows a second field.
+
+Comparison is on the **host**, not the origin: an `http` page may name its
+`https` self, because ownership and politeness both key on the host. No
+public-suffix list — `a.example.com` and `example.com` are different hosts,
+and a claim across them is refused. Conservative in the direction that costs
+coverage rather than safety.
+
+`CanonicalPolicy` is a synchronous, pure port with `SameHostCanonicalPolicy`
+behind it in `infrastructure/http`, beside the robots policy. Purity is the
+point: with no cache, clock, or state, the security property is checkable by
+reading one function, and a guard fails the build if the module grows past
+forty statements.
+
+An honoured claim enters the crawl as an **ordinary discovery** — normalised,
+deduplicated, routed, queued. There is no canonical pipeline and no path to a
+frontier that skips deduplication, which is what makes cycles terminate (`A`
+names `B`, `B` names `A`, and the filter ends it), what keeps an honoured
+claim from ever forwarding (same host ⇒ same owner), and what keeps the link
+counters honest (the claim is placed beside the page's links, not folded into
+them). `nofollow` withholds the canonical too — a page that asked for none of
+its references to be taken up must not have one taken up.
+
+`CrawlerService` compares no hosts, guarded by an AST check over its
+executable source; the parser still only extracts.
+
+**The rest of the milestone was finalization**, and it found more than it
+expected. `README.md` still announced milestone 18; `CURRENT_PROJECT_STATE.md`
+listed delivered deployment tooling as remaining; `Architecture.md` described
+the frontier as in-memory-only five milestones after `DurableFrontier`
+shipped, and called `FrontierRepository` the durable store; the handbook
+documented `benchmarks/` and `configs/` directories that do not exist and a
+nested test layout that was never built; and nine shipped docstrings promised
+delivered work as future — one of them wrongly, claiming durability removed a
+drop that durability does not touch.
+
+`check_docs.py` gained four checks so those cannot recur: milestone agreement
+across the handoff, the state document, and the README; a roadmap-freshness
+check that fails when a "remaining" row names an artefact the repository
+already has; a generated `REPOSITORY_STATISTICS.md` verified against the
+source; and a loud failure where one check previously skipped silently.
+
+Two test-suite findings, both fixed. `test_one_hundred_thousand_dispatches`
+was not slow — pytest's capture of the ~300,000 DEBUG records it emits was.
+Disabling logging for that one test cut the module from **~170 s to 6 s** and
+took roughly three minutes off every full run. And the `testcontainers.redis`
+import that warned on every session now prefers `testcontainers.community.redis`
+with a fallback, so the suite runs clean against either version.
+
+
+**Release review — the blockers a fresh pass found.** Before publication the
+repository was reviewed as though for the first time. Five items were raised
+and all five are closed; two of them mattered.
+
+**A canonical claim bypassed `CRAWLER_MAX_DEPTH`.** The depth limit was
+enforced in one place and applied only to a page's links, so a claim was
+placed at `depth + 1` unchecked — and each fetched page's claim was placed
+unchecked in turn. A chain of pages naming one another walked as far as it
+liked: `max_depth=2` fetched thirteen pages. The operator-facing guarantee
+that the setting bounds a crawl was not true, and the site being crawled
+decided how far the crawler went. The claim now passes through the *same*
+`_within_depth` call the links do — shared code rather than a second check
+that could drift — and six tests pin it, including a link-versus-canonical
+comparison at three depths.
+
+**Nothing stopped the crawler reaching non-public addresses.** A frontier is
+filled from page content, so one published link was enough to aim it at
+`169.254.169.254`, at a sibling container, or at its own coordination store.
+`docs/PRD.md` SR-004 already scoped the product to publicly accessible
+resources; nothing enforced it. An address guard in `infrastructure/http` now
+refuses loopback, private, link-local, multicast, unspecified, and
+unique-local addresses by default, checking the **resolved** address rather
+than the URL text — a guarded resolver for hostnames, covering every redirect
+hop, and a literal-address check in the fetcher for the hosts aiohttp resolves
+by not resolving. `CRAWLER_HTTP_ALLOW_PRIVATE_ADDRESSES=true` turns it off for
+a deployment crawling its own network.
+
+The three smaller items: a malformed canonical claim can no longer end a crawl
+iteration (contained, logged, the page's own links still placed); the
+redirect/`robots.txt` boundary is now documented as a known limitation with
+the conservative configuration named; and coverage is measured, gated at 90%,
+and published by CI.
+
+## Future direction
+
+**No roadmap items remain.** Every capability the PRD scopes is implemented,
+and the project is feature complete at v1.1.0.
+
+Two things are deliberately defined and unused, and both are decisions rather
+than oversights:
+
+`FrontierRepository` is a port in `core.interfaces` with no implementation and
+no caller. It describes a *domain-partitioned* frontier store — "what is
+outstanding for this host?" — which is a different shape from the dispatch
+queue `Frontier` describes, and durability arrived through the latter because
+that is what needed to survive a restart. It is **reserved for future
+extension and intentionally unimplemented**: it is part of the public API as
+`CHANGELOG.md` defines it, so removing it would be a breaking change for a
+symbol that costs nothing to keep, and the question it answers is a real one.
 
 Five event types — `HeartbeatReceived`, `NodeJoined`, `NodeLeft`,
-`OwnershipChanged`, `RateUpdated` — are likewise defined and never
-constructed. See the breakdown under *Current Architecture* for why each was
-superseded. Removing them and `FrontierRepository` is one small piece of
-deliberate housekeeping, not four.
+`OwnershipChanged`, `RateUpdated` — are defined and never constructed. See the
+breakdown under *Current Architecture* for why each was superseded. They are
+retained for the same reason: they are cheap, and removing them buys tidiness
+rather than correctness.
+
+Work that would strengthen the project without expanding its scope:
+
+| Direction | What it would improve |
+|---|---|
+| Larger-scale validation — thousands of domains, days of runtime | Evidence for the scalability claims, which are currently argued from benchmarks of parts rather than measured on a whole |
+| Frontier sharding within a node | Throughput on a node owning very many domains, where one priority queue is the shared structure |
+| Richer diagnostics — a query surface over the flight recorder | Time to diagnose, which today means reading a log stream |
+| Reproducible container builds — digest-pinned bases, `SOURCE_DATE_EPOCH` | Verifiability of a build someone else produced |
+
+Out of scope by design, and listed so the boundary stays visible: search
+indexing, ranking, machine learning, JavaScript rendering, browser automation,
+and analytics. See `PRD.md` §5.
 
 ## Quality gates
 
-All passing as of M18:
+All passing as of M20, and enforced by GitHub Actions on every push:
 
 | Gate | Result |
 |---|---|
-| Ruff Format | 203 files |
+| Ruff Format | 211 files |
 | Ruff Lint | Clean |
-| MyPy (strict) | 203 files |
-| Pytest | **2,018 tests** |
-| Benchmarks | 16 scripts, runnable together via `scripts/run_benchmarks.py` |
+| MyPy (strict) | 211 files |
+| Pytest | **2,143 tests** |
+| Documentation | `scripts/check_docs.py` — counts, event categories, configuration coverage, version, milestone agreement, roadmap freshness, generated statistics, links |
+| Coverage | **93.4%** statements and branches, gated at 90% |
+| Container | builds, runs non-root, loads its configuration |
+| Benchmarks | 17 scripts, runnable together via `scripts/run_benchmarks.py` |
 
-The gate is `scripts/check.sh`, which runs `ruff format --check src tests
-scripts`. Running `ruff format --check .` at the repository root instead also
-formats Markdown code blocks under ruff 0.16 and reports `README.md` — not a
-regression, and worth knowing before it is mistaken for one.
+The local gate is `scripts/check.sh`, which runs `ruff format --check src
+tests scripts`. Running `ruff format --check .` at the repository root instead
+also formats Markdown code blocks under ruff 0.16 and reports `README.md` —
+not a regression, and worth knowing before it is mistaken for one.
 
-One pre-existing test-suite pathology, unrelated to any milestone and worth
-recording so it is not rediscovered as a regression:
-`test_one_hundred_thousand_dispatches` runs in **4.8 s on its own** and takes
-**165–210 s inside a full run**, which is most of the suite's wall time. The
-work is unchanged either way; the difference is pytest's log capture over the
-~300,000 records that test emits. It varies by tens of seconds between runs.
+**Benchmarks are deliberately not a CI gate.** Figures from different machines
+are not comparable and a shared runner is a different machine every run; a
+threshold there would fail builds for reasons unrelated to the commit. The
+workflow runs weekly and on request to catch a benchmark that has stopped
+running at all.
+
+**The suite's long-standing wall-time pathology is fixed.**
+`test_one_hundred_thousand_dispatches` took 165–210 s inside a full run
+against 4.8 s on its own, and it was recorded here for two milestones as
+something to be aware of. It was never the scheduling work: pytest was
+capturing the ~300,000 DEBUG records the test emits. Nothing in it asserts on
+a log record, so the capture bought nothing. It now disables logging for its
+duration — restored in a `finally`, so a failure cannot silence the rest of
+the session — and `tests/test_politeness.py` runs in **6 s**, against roughly
+170 s before.
+
+The suite still behaves differently depending on whether a Docker daemon is
+running: `tests/redis_support.py` selects a backend in descending order of
+fidelity — external server, testcontainer, then `fakeredis` — and CI pins the
+high-fidelity path. If a test passes locally and fails in CI, check that
+first; pytest's header prints which backend was selected.
 
 ## Non-Negotiable
 
@@ -353,6 +529,10 @@ work is unchanged either way; the difference is pytest's log capture over the
 - The parser extracts; it obeys nothing it records
 - Robots decides *whether*; politeness decides *when*
 - The retry policy decides whether, when, and why; the orchestrator only obeys
+- A canonical claim may only affect URLs on the host that made it — a security
+  boundary, and not configurable
+- A canonical claim obeys the depth limit through the same call links use
+- Non-public addresses are refused on the resolved address, not the URL text
 - A domain waits for the longest of its constraints, never the shortest
 - Events describe; nothing about the crawl depends on who heard
 - Application publishes through the port; only the composition root subscribes

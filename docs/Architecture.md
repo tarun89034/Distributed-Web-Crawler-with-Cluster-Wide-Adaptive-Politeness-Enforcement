@@ -54,7 +54,8 @@ Every boundary the crawler crosses is expressed as a **port** — a
 
 | Port | Boundary it abstracts |
 |---|---|
-| `OwnershipRepository`, `HeartbeatRepository`, `FrontierRepository`, `RateRepository`, `BloomRepository` | cluster state persistence (Redis) |
+| `OwnershipRepository`, `RingMembershipRepository`, `HeartbeatRepository`, `RateRepository`, `BloomRepository` | cluster state persistence (Redis) |
+| `FrontierRepository` | a domain-partitioned frontier store — reserved for future extension, intentionally unimplemented |
 | `Fetcher` | outbound HTTP |
 | `Parser` | HTML link extraction |
 | `ForwardingTransport` | carrying an envelope to the node that owns its URL |
@@ -301,10 +302,10 @@ deliberately **not** applied — are documented in
 
 ### Why a local frontier
 
-The frontier is per-node and in-memory, not a shared queue in Redis. That
-follows directly from the ownership model: a node only ever crawls domains
-it owns, so its queue is private by construction. Nothing else needs to read
-it, and making it shared would buy coordination nobody asked for.
+The frontier is **per node**, not a shared queue in Redis. That follows
+directly from the ownership model: a node only ever crawls domains it owns,
+so its queue is private by construction. Nothing else needs to read it, and
+making it shared would buy coordination nobody asked for.
 
 The consequences are worth stating plainly:
 
@@ -315,12 +316,23 @@ The consequences are worth stating plainly:
 - **It survives a Redis outage.** A node keeps draining work it already
   holds.
 
-The cost is that queued work is lost if a node dies. That is a deliberate
-trade for this milestone: durable, domain-partitioned frontier storage has
-its own port (`FrontierRepository`) reserved for a later milestone, and
-recovery belongs with failure detection. Note the two are distinct ports on
-purpose — `Frontier` is the in-process scheduling queue a node dispatches
-from; `FrontierRepository` is the durable shared store.
+*Private* is not the same as *ephemeral*, and the two were separated later:
+`DurableFrontier` journals the same queue to a per-node SQLite file and
+replays it at startup, behind the same `Frontier` port and chosen by
+configuration. See [Frontier durability](#frontier-durability). The journal is
+per node for the same reason the queue is — two nodes sharing one file would
+each recover the other's URLs and crawl domains they do not own.
+
+What a bounded frontier still costs is a *dropped discovery* when it is full,
+and durability does not change that: `DurableFrontier` delegates capacity to
+the `LocalFrontier` it holds. Raising `CRAWLER_FRONTIER_MAX_SIZE` is the only
+thing that helps.
+
+`FrontierRepository` is a **different port for a different shape** — a
+domain-partitioned store, answering "what is outstanding for this host?"
+rather than "what is next?". It is reserved for future extension and is
+intentionally unimplemented; durability arrived through `Frontier` because
+what needed to survive was the dispatch queue rather than a per-domain index.
 
 ### Why forwarding envelopes instead of sending
 
@@ -3347,6 +3359,197 @@ permanently dead host costs **3 requests and 2.5 s of backoff**, and at
 `max_attempts=10` it costs 10 requests and 171 s. Finite either way, which is
 the property that separates a retry from a retry loop.
 
+## Canonical URL handling
+
+A page may declare `<link rel="canonical" href="…">` to say "the real address
+of this content is over there". The parser has recorded that tag since
+milestone 11 and nothing acted on it until milestone 20, and the four-milestone
+delay was not an oversight. This is the one input to the crawler that is
+**wholly attacker-controlled and asks to be believed**, and the obvious
+implementation is a denial-of-crawl vulnerability.
+
+### The threat model
+
+Four threats, in descending order of how much they matter.
+
+**T1 — Deduplication poisoning.** *Critical.* The natural implementation is to
+treat the declared URL as the deduplication key for the page just fetched: the
+crawler has this content, so record the canonical form as seen. That hands any
+page on the internet the ability to record an **arbitrary** URL as seen. The
+seen-URL filter is a Bloom filter, shared cluster-wide, and it **cannot
+delete** — so a single tag bars a single URL from the crawl permanently, and a
+page serving a rotating canonical bars as many as it is asked for. No amount
+of later cleanup recovers it; the filter has no remove operation and cannot be
+given one without losing the property that makes it cheap.
+
+**T2 — Frontier injection.** *Low.* An unconditionally honoured claim lets a
+page introduce one arbitrary URL into the crawl. This is the same channel
+`<a href>` already is, at one URL per page instead of fifty — a *narrower*
+channel than the one the crawler already accepts by design.
+
+**T3 — Ownership and politeness evasion.** *Low.* A cross-host claim would move
+work onto another node's ring position and another domain's rate bucket. Both
+subsystems handle it correctly already; it is listed because it is the threat
+people expect to be the important one, and it is not.
+
+**T4 — Canonical cycles.** *Nil, given the design.* Two pages naming each other
+would spin if claims were chased transitively.
+
+### The rule
+
+One sentence governs the whole feature:
+
+> **A canonical claim may only affect URLs on the host that made it.**
+
+This is defensible because a site can *already* control which of its own URLs
+get crawled — `robots.txt`, `nofollow`, and HTTP redirects all do it.
+Honouring a same-host claim grants no authority the site did not already have.
+Honouring a cross-host claim grants authority over **someone else's**
+resources to whoever can publish a tag, and no configuration should be able to
+make that trade.
+
+**The rule is a security boundary and is deliberately not configurable.**
+`CRAWLER_CANONICAL_ENABLED=false` removes the feature; there is no setting
+that keeps it and relaxes the boundary. A dangerous option that exists is an
+option that eventually gets set — by someone chasing coverage who did not read
+this section.
+
+`CanonicalConfig` has exactly one field, and `test_the_boundary_has_no_configuration`
+fails the build if a second appears.
+
+### Host, not origin
+
+Equality is on the **host** alone; scheme and port may differ. Requiring a full
+origin match would refuse the commonest honest claim on the web — an `http`
+page naming its `https` self mid-migration — while adding no safety, because
+ownership and politeness both key on the host. No public-suffix list is used
+and none is wanted: `a.example.com` and `example.com` are different hosts, and
+a claim across them is refused. The conservatism runs in the direction that
+costs coverage rather than the direction that costs safety.
+
+### Why it is a port
+
+`CanonicalPolicy` is **synchronous and pure** — two URLs in, a verdict out; no
+I/O, no clock, no state between calls, nothing held per page or per host.
+That is not tidiness. It is what lets a reader establish the security property
+by reading one function, with no cache to reason about and no ordering that
+could change an answer. `test_the_policy_module_is_short_enough_to_read` fails
+the build if the module grows past forty statements, on the grounds that a
+boundary nobody can hold in their head is a boundary nobody is checking.
+
+### Where an honoured claim goes
+
+Exactly where a discovered link goes, through exactly the same calls:
+
+```
+canonical claim ──▶ policy ──▶ honoured ──▶ deduplicate ──▶ resolve owner
+                       │                                          │
+                    rejected                                   frontier
+                       │
+                  counted, logged, published — and nothing else
+```
+
+There is **no canonical pipeline**, and no path from a claim to the frontier
+that skips deduplication. Three consequences follow, and each is a property
+rather than a hope:
+
+- **Cycles terminate.** A claim is never chased. `A` naming `B` while `B` names
+  `A` ends the first time the filter is asked.
+- **An honoured claim never forwards.** Same host means the same `DomainName`,
+  the same ring position, and therefore the node that fetched the page. This
+  falls out of the rule; nothing asserts it in the placement code.
+- **The link counters stay honest.** The claim is placed *beside* the page's
+  links rather than folded into them, so `discovered ≥ accepted ≥ routed +
+  forwarded` still holds. The parser found the links; it did not find this.
+
+### `nofollow` withholds the canonical too
+
+A canonical is an identity claim rather than a link the page invites the
+crawler to follow, so there is a real argument for treating the two
+differently. It was not taken. A page that asked for none of its outbound
+references to be taken up, and then had one taken up, has had a directive
+leak — and leak-free is worth more than the distinction.
+
+### What is *not* done, and why
+
+The claim is **not** applied retroactively to the page that made it. The source
+URL was fetched and is already recorded as seen, and the filter cannot unsee
+it. So an honoured claim does not "replace" anything: it adds one URL to the
+crawl and is reported on the outcome. `noindex` remains recorded and acted on
+nowhere, for the reason it always was — this crawler maintains no index.
+
+The parser is untouched. It still extracts the tag and still decides nothing,
+and `test_the_parser_never_imports_the_canonical_policy` fails the build if
+that stops being true. `CrawlerService` compares no hosts, guarded by an AST
+check over its executable source.
+
+### What it costs
+
+**9.1 µs per page** at a realistic mix of claims, because the overwhelming
+majority name the page itself and that is the cheapest branch (8.9 µs; same
+host 12.5 µs; cross host 13.7 µs). Against a fetch measured in tens of
+milliseconds, that is roughly a ten-thousandth of the work of retrieving the
+page the claim is about.
+
+A *rejection* costs **54 µs**, and almost all of it is the log record rather
+than the comparison — deliberately, since a refusal is the one branch an
+operator needs to be able to see. Rejections are rare enough that this is
+irrelevant, and it is recorded here so a host emitting them in volume is
+diagnosed as what it is.
+
+## Network egress, and the address guard
+
+The crawler's frontier is filled from page content. That makes *which address
+does this URL reach?* a question an attacker gets to influence, and answering
+it carelessly turns a crawler into a request proxy onto the network it runs
+in. The full operator-facing treatment is in
+[Deployment.md](Deployment.md#network-egress); what belongs here is why the
+check sits where it does.
+
+**On the resolved address, never on the URL text.** `http://localhost/`,
+`http://127.0.0.1/`, and `http://ordinary-name.example/` whose A record points
+at `127.0.0.1` are the same request, and only the last is invisible to a
+string check. A guard that inspected URLs would be a guard that stops the
+attacker who did not try.
+
+**Two halves, because aiohttp has two paths.** The connector resolves
+hostnames through a resolver — which a wrapper can filter, and which is
+consulted on every redirect hop, so the guard survives redirection without the
+fetcher knowing redirects exist. But a host that is *already* an IP literal
+short-circuits the resolver entirely, so the fetcher checks those itself,
+before the request and again for every hop the response records. Neither half
+is sufficient and the seam between them is tested.
+
+**`ipaddress.is_global` decides.** The named categories — loopback, private,
+link-local, multicast, unspecified — exist to *explain* a refusal in a log
+line, not to make it. Hand-rolling the ranges would be a second, worse answer
+that drifts from the standard library's as the registries change.
+
+**It is not configurable per range.** One switch, off by default. An operator
+crawling their own network wants the guard gone; a partial exemption is a
+boundary with a shape nobody can hold in their head, and this is the second
+security boundary in the codebase to reach that conclusion — the first being
+the canonical rule above.
+
+A refusal is a `BlockedAddressError`, which is permanent (retrying reaches the
+same answer) and is classified as the crawler's own limit rather than the
+site's, so a refused address never slows a domain down.
+
+### The redirect boundary this does *not* close
+
+`robots.txt` is evaluated once, on the dispatched URL, before the fetch. A
+redirect to another host is followed without that host's rules being read, and
+its politeness bucket and ownership are the original host's too. This is a
+**known limitation**, documented rather than fixed in 1.1.0, and the reasoning
+is in [Deployment.md](Deployment.md#redirects-and-robotstxt): the exception is
+one request and does not propagate, since everything discovered on the
+redirected page re-enters the pipeline at the top and is checked normally.
+Closing it properly means following hops by hand, which changes timeout
+accounting, loop detection, and the meaning of `final_url` — a behavioural
+change to the fetch path that does not belong in the same release as a
+security fix. `CRAWLER_HTTP_MAX_REDIRECTS=0` is the conservative
+configuration and is one setting.
+
 ## How future milestones fit
 
 Each subsequent milestone fills in a hole that already has a shape:
@@ -3369,7 +3572,12 @@ Each subsequent milestone fills in a hole that already has a shape:
 | ~~Crawl loop orchestration~~ ✅ | `application` + `infrastructure/scheduling` | none — consumes `Fetcher`, `Parser`, and a new `RateFeedbackReporter` | `CrawlOutcome`/`CrawlProgress` models, `CrawlStatus`, `CRAWLER_SEED_URLS` |
 | ~~Event dispatcher~~ ✅ | `infrastructure/messaging` | new `EventPublisher`/`EventSubscriber`/`EventDispatcher` | `EventDispatchSnapshot`/`SubscriberReport`, `EventingConfig`, six `CRAWLER_EVENTS_*` settings |
 | ~~Retry of failed fetches~~ ✅ | `infrastructure/scheduling` + `application` | new `RetryPolicy`, `RetryBackoffSink` | `FetchFailure`/`RetryDecision` models, `QueueEntry.attempt`, `RetryConfig`, seven `CRAWLER_RETRY_*` settings, two retry events |
-| Canonical URL handling | `application` | none | needs a threat model first — the value is attacker-controlled page content |
+| ~~Canonical URL handling~~ ✅ | `infrastructure/http` + `application` | new `CanonicalPolicy` | `CanonicalVerdict` model, `CanonicalOutcome` enum, `CanonicalConfig`, three `CrawlOutcome` fields, four `CrawlProgress` counters, two canonical events |
+
+Every roadmap item is now delivered. Future work strengthens what exists —
+scalability, reliability, observability, developer experience — rather than
+adding crawler capabilities; see `docs/PRD.md` §16 for what remains
+deliberately out of scope.
 
 ### Production readiness
 
@@ -3408,10 +3616,14 @@ contains.
 **Shutdown runs outermost-inward**, and the order is the design: stop
 generating work, stop accepting it, let in-flight work finish, write out what
 must survive, then release what the earlier phases were using. Reversing any
-pair breaks the one before it. The only thing that must survive is the
-node's *heartbeat withdrawal* — everything else is either already in Redis
-(the Bloom filter is written through), deliberately per-process (adaptive
-rates), or deliberately in memory (the frontier). Withdrawing turns a
+pair breaks the one before it. The only thing this phase must *itself* write
+is the node's *heartbeat withdrawal* — everything else is either already in
+Redis (the Bloom filter is written through), deliberately per-process
+(adaptive rates), or already durable by the time shutdown begins, since
+`DurableFrontier` journals on every change rather than at exit. A node running
+without durability keeps its frontier in memory and loses it, which is the
+documented trade of that configuration rather than a property of shutdown.
+Withdrawing turns a
 departure peers would have to *detect* into one they simply observe, which is
 the difference between rebalancing in one observation and rebalancing after
 the full unavailability threshold.

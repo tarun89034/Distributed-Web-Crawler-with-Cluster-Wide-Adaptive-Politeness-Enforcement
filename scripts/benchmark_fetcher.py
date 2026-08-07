@@ -54,7 +54,11 @@ async def local_server() -> AsyncIterator[str]:
 
 
 def a_config(*, max_connections_per_host: int = 32) -> HttpConfig:
-    """Return HTTP settings for the benchmark."""
+    """Return HTTP settings for the benchmark.
+
+    The benchmark serves from a loopback server, which the address guard is
+    there to refuse, so it opts out.
+    """
     return HttpConfig(
         connect_timeout_seconds=5.0,
         read_timeout_seconds=10.0,
@@ -65,6 +69,7 @@ def a_config(*, max_connections_per_host: int = 32) -> HttpConfig:
         max_response_bytes=10 * 1024 * 1024,
         accept="text/html",
         accept_language="en",
+        allow_private_addresses=True,
     )
 
 

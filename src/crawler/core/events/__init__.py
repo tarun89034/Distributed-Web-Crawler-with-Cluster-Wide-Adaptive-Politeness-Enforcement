@@ -10,6 +10,8 @@ whichever subscribers the composition root registered.
 
 from crawler.core.events.base import DomainEvent
 from crawler.core.events.events import (
+    CanonicalHonoured,
+    CanonicalRejected,
     ClusterRecovered,
     DispatchAllowed,
     DispatchBlocked,
@@ -54,6 +56,8 @@ from crawler.core.events.events import (
 )
 
 __all__ = [
+    "CanonicalHonoured",
+    "CanonicalRejected",
     "ClusterRecovered",
     "DispatchAllowed",
     "DispatchBlocked",

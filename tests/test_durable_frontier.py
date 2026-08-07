@@ -577,6 +577,12 @@ class TestSurvivingACrash:
         assert await drain(restarted) == ["https://example.com/in-flight"]
         await restarted.aclose()
 
+    # A crash does not close its files, which is the whole point of the
+    # simulation: the test abandons connections deliberately rather than
+    # closing them, and CPython notices on collection. Visible only under
+    # coverage, which changes when collection happens. Filtered here rather
+    # than globally so a genuine leak anywhere else still shows up.
+    @pytest.mark.filterwarnings("ignore:unclosed database:ResourceWarning")
     async def test_a_crash_mid_crawl_leaves_the_remaining_work(self, tmp_path: Path) -> None:
         path = tmp_path / "f.db"
         frontier = a_frontier(path)

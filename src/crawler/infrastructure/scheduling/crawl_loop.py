@@ -22,7 +22,7 @@ from datetime import datetime
 from typing import Final, final
 
 from crawler.core.clock import Clock, system_clock
-from crawler.core.domain import CrawlStatus
+from crawler.core.domain import CanonicalOutcome, CrawlStatus
 from crawler.core.exceptions import ConfigurationError, CrawlerError
 from crawler.core.logging import get_logger
 from crawler.core.models import CrawlOutcome, CrawlProgress
@@ -206,6 +206,10 @@ class CrawlLoop:
             pages_robots_denied=self._progress.pages_robots_denied,
             pages_nofollow=self._progress.pages_nofollow,
             pages_noindex=self._progress.pages_noindex,
+            canonical_honoured=self._progress.canonical_honoured,
+            canonical_placed=self._progress.canonical_placed,
+            canonical_rejected=self._progress.canonical_rejected,
+            canonical_self=self._progress.canonical_self,
             fetch_seconds=self._progress.fetch_seconds,
             retries_scheduled=self._progress.retries_scheduled,
             retries_exhausted=self._progress.retries_exhausted,
@@ -379,6 +383,10 @@ class CrawlLoop:
         """
         current = self._progress
         retried = outcome.is_retry and not outcome.is_idle
+        canonical = outcome.canonical_outcome
+        honoured = canonical is CanonicalOutcome.HONOURED
+        rejected = canonical is CanonicalOutcome.REJECTED
+        self_referential = canonical is CanonicalOutcome.SELF_REFERENTIAL
         self._progress = CrawlProgress(
             iterations=current.iterations + 1,
             idle_iterations=current.idle_iterations + (1 if outcome.is_idle else 0),
@@ -392,6 +400,10 @@ class CrawlLoop:
             pages_robots_denied=current.pages_robots_denied + (1 if outcome.robots_denied else 0),
             pages_nofollow=current.pages_nofollow + (1 if outcome.nofollow else 0),
             pages_noindex=current.pages_noindex + (1 if outcome.noindex else 0),
+            canonical_honoured=current.canonical_honoured + (1 if honoured else 0),
+            canonical_placed=current.canonical_placed + (1 if outcome.canonical_placed else 0),
+            canonical_rejected=current.canonical_rejected + (1 if rejected else 0),
+            canonical_self=current.canonical_self + (1 if self_referential else 0),
             fetch_seconds=current.fetch_seconds + outcome.fetch_duration_seconds,
             retries_scheduled=current.retries_scheduled + (1 if outcome.retry_scheduled else 0),
             retries_exhausted=current.retries_exhausted + (1 if outcome.retry_exhausted else 0),

@@ -320,6 +320,44 @@ class MetricsCollector:
                         "index, so nothing further follows from the directive."
                     ),
                 ),
+                Metric(
+                    name="canonical_honoured_total",
+                    value=float(progress.canonical_honoured),
+                    kind="counter",
+                    help_text=(
+                        "Canonical claims believed: a page named another URL on its own host."
+                    ),
+                ),
+                Metric(
+                    name="canonical_placed_total",
+                    value=float(progress.canonical_placed),
+                    kind="counter",
+                    help_text=(
+                        "Honoured canonical claims that queued a URL. Lower than "
+                        "canonical_honoured_total whenever the named URL had been seen already, "
+                        "which is the ordinary case rather than a problem."
+                    ),
+                ),
+                Metric(
+                    name="canonical_rejected_total",
+                    value=float(progress.canonical_rejected),
+                    kind="counter",
+                    help_text=(
+                        "Canonical claims refused for naming a host the page does not serve. "
+                        "Every refusal has this one cause. A host driving this upward is either "
+                        "misconfigured or trying to bar URLs it does not own from the crawl."
+                    ),
+                ),
+                Metric(
+                    name="canonical_self_referential_total",
+                    value=float(progress.canonical_self),
+                    kind="counter",
+                    help_text=(
+                        "Canonical claims naming the page itself. Asks for nothing and is "
+                        "counted only so the other three read against the volume of pages "
+                        "carrying the tag at all — most of them."
+                    ),
+                ),
             ]
         )
         mean_fetch = progress.mean_fetch_seconds

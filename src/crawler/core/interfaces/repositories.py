@@ -83,7 +83,34 @@ class HeartbeatRepository(Protocol):
 
 
 class FrontierRepository(Protocol):
-    """Stores the per-domain crawl frontier (URLs waiting to be fetched)."""
+    """Stores the per-domain crawl frontier (URLs waiting to be fetched).
+
+    **Reserved for future extension. Intentionally unimplemented.**
+
+    This port describes a *domain-partitioned* store: work indexed by the
+    domain it belongs to, so a caller can ask for one domain's queue without
+    reading the rest. Nothing implements it and nothing calls it.
+
+    Durability arrived through :class:`~crawler.core.interfaces.Frontier`
+    instead, because what needed to survive a restart was the node's *dispatch
+    queue* — one ordered sequence — rather than a per-domain index. The two
+    are different shapes and the difference matters: a dispatch queue answers
+    "what is next?", which is the question the scheduler asks, and a
+    domain-partitioned store answers "what is outstanding for this host?",
+    which nothing currently asks.
+
+    It is retained rather than deleted for two reasons. It is part of the
+    public API as ``CHANGELOG.md`` defines it, so removing it would be a
+    breaking change for a symbol that costs nothing to keep. And the question
+    it answers is a real one — per-domain frontier inspection, or a shared
+    store for a deployment that wanted work to outlive the node holding it —
+    so the shape is worth preserving for whoever needs it.
+
+    Anything implementing this must not be mistaken for a replacement for
+    ``Frontier``: the scheduler dispatches through that port and only that
+    port, and a second queue that the scheduler could not see would be work
+    the crawler never performs.
+    """
 
     async def push(self, entry: QueueEntry) -> None:
         """Add ``entry`` to its domain's frontier queue."""

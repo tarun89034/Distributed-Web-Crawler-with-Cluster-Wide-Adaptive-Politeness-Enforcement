@@ -157,6 +157,106 @@ expects to crawl; each entry is a few hundred bytes, and past the bound rules
 are re-retrieved rather than held. `crawler_robots_evictions_total` says
 whether you got it wrong.
 
+## Network egress
+
+**The crawler refuses to connect to non-public addresses, and this is on by
+default.** Loopback, RFC 1918 private space, link-local (including the cloud
+metadata address `169.254.169.254`), multicast, the unspecified address, and
+IPv6 unique-local are all rejected before a connection is made.
+
+### Why this is a security control and not hygiene
+
+A crawler's frontier is filled from page content, and page content is written
+by whoever runs the site. That makes *which address does this URL reach?* a
+question an attacker gets to influence. Without a guard, one published link is
+enough to make the crawler issue a request on a stranger's behalf to something
+only the crawler can reach:
+
+```html
+<a href="http://169.254.169.254/latest/meta-data/iam/security-credentials/">…</a>
+<a href="http://redis:6379/">…</a>
+<a href="http://127.0.0.1:9101/metrics">…</a>
+```
+
+In the shipped compose topology all three are reachable from inside the
+container. The first is an instance's credentials.
+
+### What is checked, and where
+
+The check is on the **resolved address**, never on the URL text, because
+`http://localhost/`, `http://127.0.0.1/`, and a hostname whose A record points
+at `127.0.0.1` are the same request and only the last is invisible to a
+string check. It runs in two places, and both are needed:
+
+| | Covers | Why the other half misses it |
+|---|---|---|
+| A guarded DNS resolver | Every **hostname**, on the first hop and on every redirect | The connector resolves each hop, so nothing above has to know redirects happen |
+| A literal-address check in the fetcher | Hosts that are already **IP literals** | aiohttp skips the resolver entirely for those |
+
+A name resolving to a *mixture* of public and private addresses keeps the
+public ones. A host with both a public and an internal interface is a real
+configuration, and refusing it outright would block a legitimate site over an
+address the crawler was never going to use.
+
+A refused address ends the fetch as a `BlockedAddressError`. It is **not
+retried** — the address a name resolves to is not a statement about this
+moment — and it does **not** slow the domain down, because it is this
+crawler's refusal rather than evidence about the host's capacity.
+
+### Turning it off
+
+```sh
+CRAWLER_HTTP_ALLOW_PRIVATE_ADDRESSES=true
+```
+
+For the deployment that is *deliberately* crawling its own network — an
+intranet index, a staging environment, this project's own test suite against a
+local server. It is a single switch rather than a list of permitted ranges, on
+the grounds that an operator crawling their own network wants the guard gone
+and a partial exemption is a boundary nobody can hold in their head.
+
+Leave it off otherwise. The deployment that needs it knows it does; the
+deployment that does not should never find out by being exploited.
+
+## Redirects and robots.txt
+
+**Known limitation, and deliberate for 1.1.0.** `robots.txt` is evaluated once
+per dispatched URL, *before* the fetch. Redirects are then followed by the
+HTTP client, up to `CRAWLER_HTTP_MAX_REDIRECTS`, and the rules of a host
+reached *by redirect* are not consulted.
+
+So a URL on `a.example` that the crawler is permitted to fetch, which
+redirects to `b.example`, results in one request to `b.example` without
+`b.example`'s rules having been read. The same applies to that hop's
+politeness bucket and its ownership: both were resolved for the original host.
+
+### Why this is acceptable at this version
+
+- **It is bounded and small.** One request per redirected URL, not a crawl of
+  the destination. Nothing discovered on the redirected page bypasses
+  anything: every link it yields re-enters the pipeline at the top, is
+  normalised, deduplicated, routed to whoever owns *its* host, and robots-checked
+  before it is fetched. The exception does not propagate.
+- **The address guard still applies to every hop**, so a redirect cannot be
+  used to reach somewhere the crawler must not — see [Network
+  egress](#network-egress). The two limitations are independent, and the one
+  with security consequences is closed.
+- **Closing it properly means redesigning redirect handling** — following hops
+  manually so each can be checked, which changes timeout accounting, the
+  redirect-loop detection, and the meaning of `final_url`. That is a
+  behavioural change to the fetch path, and shipping it alongside a security
+  fix would put two things in one release note.
+
+### What an operator should know
+
+If you crawl a corpus with heavy cross-host redirection and strict robots
+requirements, set `CRAWLER_HTTP_MAX_REDIRECTS=0`. Redirects are then not
+followed at all, the `3xx` is recorded as the response it is, and the
+`Location` target is only ever fetched if it is discovered as an ordinary
+link — with its own robots check, on the node that owns it.
+
+That is the conservative configuration, and it is one setting.
+
 ## Event dispatch
 
 On by default, inline by default, and the defaults are the ones to run with.
@@ -252,32 +352,92 @@ and level before the node starts.
 
 ## Container
 
-```dockerfile
-FROM python:3.13-slim
-WORKDIR /app
-COPY . .
-RUN pip install --no-cache-dir uv && uv sync --frozen --no-dev
+The repository ships a production Dockerfile. Build it:
 
-ENV CRAWLER_FORWARDING_LISTEN_HOST=0.0.0.0 \
-    CRAWLER_OBSERVABILITY_LISTEN_HOST=0.0.0.0
-
-EXPOSE 8900 9100
-# Fails the build if the image cannot validate its own configuration.
-RUN uv run crawler validate --offline
-
-ENTRYPOINT ["uv", "run", "crawler"]
-CMD ["serve"]
+```sh
+docker build -t distributed-web-crawler:1.1.0 .
 ```
 
-`--offline` skips the checks that need Redis, which is not reachable at build
-time. It still catches every configuration error, a ring that cannot answer,
-and a bad bind address.
+Four decisions in it are worth knowing, because each is one an operator would
+otherwise have to make.
 
-**Allow at least 10 seconds for shutdown.** The stop sequence closes the
+**Two stages.** Everything needed to build an environment — uv, a resolver, a
+toolchain — is discarded, and the runtime image receives an installed
+virtualenv and nothing else. No package manager, no lock file, no build tools
+in the shipped image. It comes out around 210 MB.
+
+**Reproducible, in the sense that matters.** Base images pinned to a patch
+tag, uv pinned to a version, and `uv sync --frozen`, which installs exactly
+what `uv.lock` records or fails rather than quietly re-resolving. Two builds
+of one commit install identical dependencies. They are not bit-identical
+images; see [Release.md](Release.md) for what that would additionally take.
+
+**Non-root, at a fixed uid.** The image runs as uid 10001, and the uid is
+fixed rather than merely named because a volume mounted for the frontier
+journal is owned by a *number* on the host.
+
+**Exec-form entrypoint, no shell.** The crawler installs SIGTERM and SIGINT
+handlers and stops in four ordered phases. A shell at PID 1 would swallow the
+signal and every one of those phases would be lost to a kill.
+
+The image sets three defaults that differ from the application's own:
+`CRAWLER_OBSERVABILITY_LISTEN_HOST` and `CRAWLER_FORWARDING_LISTEN_HOST` to
+`0.0.0.0`, and `CRAWLER_REDIS_HOST` to `redis`. Both listen addresses default
+to loopback in the schema deliberately — exposing a node should be a decision
+rather than an accident — and inside a container the network namespace has
+already made that decision. The reasoning lives in the image, where it
+belongs, rather than in a configuration schema that has no idea it is in a
+container.
+
+### Health check
+
+The image declares one, probing `/health` over HTTP with Python's own
+`urllib` rather than installing curl for the purpose:
+
+```
+HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3
+```
+
+Probing over HTTP rather than reading state directly is the point: it is the
+only version that also proves the server is up. `/health` answers `200` for
+`degraded`, which is what you want — a node that cannot reach Redis is
+degraded and still crawling what it owns.
+
+### Shutdown
+
+**Allow at least 10 seconds**, and 30 is better. The stop sequence closes the
 inbound endpoint, waits up to 5 seconds for in-flight work, withdraws the
 node's heartbeat, and releases its pools. A shorter grace period converts an
-orderly stop into a kill, which costs peers the whole unavailability
-threshold before they notice.
+orderly stop into a kill, which costs peers the whole unavailability threshold
+before they notice a node that could have told them.
+
+Measured on the shipped image: `docker stop` completes in about 6 seconds with
+exit code 0, having run all four phases.
+
+### Development cluster
+
+`docker-compose.yml` runs Redis and one to three nodes:
+
+```sh
+docker compose up --build                        # one node
+docker compose --profile cluster up --build      # three
+docker compose --profile metrics up --build      # add Prometheus on :9090
+```
+
+It is a development environment, not a production manifest — it binds to
+loopback, keeps no Redis persistence, and gives every node a fixed identity —
+but it is the real image running the real code.
+
+Expect `transient forwarding failure` warnings in the first second or two of a
+cluster start. Nodes coming up together open forwarding clients before their
+peers' inbound endpoints are listening. Nothing is lost: every node is given
+the same seed list, so the node that *owns* a seed places it locally whether
+or not anyone managed to forward a copy.
+
+Each node gets its own named volume. **Never share one**: a frontier journal
+is one node's pending work, and two nodes on one file would each recover the
+other's URLs and crawl domains they do not own — the one way to break derived
+ownership without touching the ring.
 
 ## Orchestrator probes
 

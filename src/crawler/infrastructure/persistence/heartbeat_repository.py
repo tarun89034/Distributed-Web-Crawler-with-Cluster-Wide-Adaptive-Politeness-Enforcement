@@ -33,7 +33,9 @@ class RedisHeartbeatRepository:
     between machines.
 
     Interpreting that absence — deciding a node is dead and reassigning its
-    work — is not this class's job and arrives in a later milestone.
+    work — is not this class's job. It belongs to the failure detector and the
+    recovery coordinator, which read what this stores and conclude nothing
+    here.
     """
 
     __slots__ = ("_policy", "_provider", "_ttl_seconds")

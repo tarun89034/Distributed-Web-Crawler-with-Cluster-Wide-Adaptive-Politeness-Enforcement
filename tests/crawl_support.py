@@ -45,7 +45,7 @@ from crawler.core.config import (
 )
 from crawler.core.domain import RobotsDirective
 from crawler.core.exceptions import BloomFilterError, CrawlerError, NetworkError
-from crawler.core.interfaces import EventPublisher, Frontier
+from crawler.core.interfaces import CanonicalPolicy, EventPublisher, Frontier
 from crawler.core.models import (
     BloomSnapshot,
     FetchContext,
@@ -54,13 +54,18 @@ from crawler.core.models import (
     ForwardingResult,
     ParseResult,
 )
+from crawler.core.normalization import normalize_url
 from crawler.core.value_objects import URL, DomainName, NodeID, URLFingerprint
 from crawler.infrastructure.hashing import (
     ConsistentHashRing,
     HashRingOwnershipResolver,
     Sha256UrlFingerprinter,
 )
-from crawler.infrastructure.http import ROBOTS_PATH, CachingRobotsPolicy
+from crawler.infrastructure.http import (
+    ROBOTS_PATH,
+    CachingRobotsPolicy,
+    SameHostCanonicalPolicy,
+)
 from crawler.infrastructure.network import BoundedEnvelopeRegistry
 from crawler.infrastructure.persistence import SqliteFrontierStore
 from crawler.infrastructure.scheduling import (
@@ -183,7 +188,7 @@ class Page:
     a permanently failing one only ever proves the giving-up half.
     """
 
-    __slots__ = ("body", "heals_after", "links", "robots", "status")
+    __slots__ = ("body", "canonical", "heals_after", "links", "robots", "status")
 
     def __init__(
         self,
@@ -193,12 +198,14 @@ class Page:
         body: bytes = b"",
         robots: Iterable[RobotsDirective] = (),
         heals_after: int = 0,
+        canonical: str | None = None,
     ) -> None:
         self.links = tuple(links)
         self.status = status
         self.body = body
         self.robots = frozenset(robots)
         self.heals_after = heals_after
+        self.canonical = canonical
 
 
 class RobotsFile:
@@ -254,9 +261,16 @@ class FakeWeb:
         status: int = 200,
         robots: Iterable[RobotsDirective] = (),
         heals_after: int = 0,
+        canonical: str | None = None,
     ) -> "FakeWeb":
         """Add a page and return self, so a site map reads as one expression."""
-        self._pages[url] = Page(links, status=status, robots=robots, heals_after=heals_after)
+        self._pages[url] = Page(
+            links,
+            status=status,
+            robots=robots,
+            heals_after=heals_after,
+            canonical=canonical,
+        )
         return self
 
     def add_robots(self, origin: str, text: str | bytes = "", *, status: int = 200) -> "FakeWeb":
@@ -386,10 +400,15 @@ class FakeParser:
         self.parsed.append(url.value)
         entry = self._web.page(url.value)
         links = tuple(URL(link) for link in (entry.links if entry is not None else ()))
+        declared = entry.canonical if entry is not None else None
         return ParseResult(
             source_url=url,
             discovered_urls=links,
             meta_robots=entry.robots if entry is not None else frozenset(),
+            # Normalised here because the real parser normalises what it
+            # extracts, and a policy fed un-normalised input from a fake would
+            # be answering a question production never asks it.
+            canonical_url=normalize_url(URL(declared)) if declared is not None else None,
             encoding="utf-8",
             parse_duration_seconds=0.001,
         )
@@ -524,6 +543,7 @@ class Harness:
     """
 
     __slots__ = (
+        "canonical",
         "clock",
         "deduplication",
         "events",
@@ -563,6 +583,7 @@ class Harness:
         retry: RetryConfig | None = None,
         heals_after: Mapping[str, int] | None = None,
         frontier: "Frontier | None" = None,
+        canonical: bool | CanonicalPolicy = False,
     ) -> None:
         """Assemble a crawler over ``web``.
 
@@ -590,6 +611,13 @@ class Harness:
                 the same number on every run.
             heals_after: URLs in ``fetch_errors`` that stop raising after this
                 many attempts. Absent means the error is permanent.
+            canonical: Act on ``<link rel="canonical">`` claims. ``False``
+                leaves the node without a canonical policy at all, which is
+                both what ``CRAWLER_CANONICAL_ENABLED=false`` produces and
+                what every test written before this milestone assumes.
+                ``True`` installs the production policy; a policy object
+                installs that instead, for the tests about a policy that
+                misbehaves.
             frontier: Dispatch from this instead of a fresh ``LocalFrontier``.
                 For the tests that need a frontier which misbehaves — one that
                 refuses an enqueue, say — which is otherwise unreachable
@@ -663,6 +691,16 @@ class Harness:
             if retry is None
             else ExponentialBackoffRetryPolicy(retry, random=Random(_JITTER_SEED))
         )
+        # The production policy, unconfigured because it has nothing to
+        # configure: the rule it enforces is not a deployment decision. A
+        # policy object may be passed instead of `True` for the tests about
+        # what happens when one misbehaves — a seam, so no test has to reach
+        # into the service's private state to install one.
+        self.canonical: CanonicalPolicy | None = None
+        if canonical is True:
+            self.canonical = SameHostCanonicalPolicy()
+        elif canonical is not False:
+            self.canonical = canonical
         self.service = CrawlerService(
             self.scheduler,
             self.fetcher,
@@ -676,6 +714,7 @@ class Harness:
             ),
             robots=self.robots,
             crawl_delay=self.politeness if self.robots is not None else None,
+            canonical=self.canonical,
             retry=self.retry,
             retry_backoff=self.politeness if self.retry is not None else None,
             events=events,

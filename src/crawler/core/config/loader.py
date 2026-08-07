@@ -12,6 +12,7 @@ from crawler.core.config.schema import (
     DEFAULT_RETRY_STATUS_CODES,
     ApplicationConfig,
     BloomFilterConfig,
+    CanonicalConfig,
     CrawlerConfig,
     EventingConfig,
     FailureDetectionConfig,
@@ -54,6 +55,7 @@ class ConfigLoader:
             http=self._load_http(),
             frontier=self._load_frontier(),
             robots=self._load_robots(),
+            canonical=self._load_canonical(),
             eventing=self._load_eventing(),
             retry=self._load_retry(),
             rate_limiter=self._load_rate_limiter(),
@@ -141,6 +143,9 @@ class ConfigLoader:
                 str,
             ),
             accept_language=self._get("CRAWLER_HTTP_ACCEPT_LANGUAGE", "en", str),
+            allow_private_addresses=self._get(
+                "CRAWLER_HTTP_ALLOW_PRIVATE_ADDRESSES", False, _parse_bool
+            ),
         )
 
     def _load_frontier(self) -> FrontierConfig:
@@ -170,6 +175,11 @@ class ConfigLoader:
             cache_size=self._get("CRAWLER_ROBOTS_CACHE_SIZE", 4096, int),
             max_bytes=self._get("CRAWLER_ROBOTS_MAX_BYTES", 512 * 1024, int),
             on_unreachable=self._get("CRAWLER_ROBOTS_ON_UNREACHABLE", "deny", str).strip().lower(),
+        )
+
+    def _load_canonical(self) -> CanonicalConfig:
+        return CanonicalConfig(
+            enabled=self._get("CRAWLER_CANONICAL_ENABLED", True, _parse_bool),
         )
 
     def _load_retry(self) -> RetryConfig:

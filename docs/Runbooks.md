@@ -793,3 +793,73 @@ Do not conclude the crawl is stalled from this page alone. Check
 `crawler_pages_fetched_total`: a node retrying one bad domain while fetching
 thousands of good pages is healthy, and the exhaustion counter says nothing
 about the rest of the crawl.
+
+## Cross-host canonical claims
+
+### What you see
+
+`crawler_canonical_rejected_total` climbing, and `CanonicalRejected` records in
+the log stream:
+
+```
+canonical claim rejected  url=https://some.host/page
+                          declared_url=https://elsewhere.example/target
+                          reason=cross-host
+```
+
+Nothing else changes. Crawl throughput, fetch failures, and the frontier are
+all unaffected, because a refused claim is refused before anything is placed.
+
+### What it means
+
+A page declared `<link rel="canonical">` pointing at a URL on a host it does
+not serve, and the crawler refused to act on it.
+
+**This is the security boundary working, not a fault.** Honouring such a claim
+would let one page record an arbitrary URL as seen in a cluster-wide filter
+that cannot delete, barring that URL from the crawl permanently. See
+[Architecture.md](Architecture.md#canonical-url-handling) for the threat model.
+
+Two situations produce these, and they need different responses.
+
+**A trickle across many hosts is normal.** Syndicated content, CDN
+misconfiguration, and sites that moved domains without updating their tags all
+produce honest cross-host canonicals. The crawler refuses them, the pages are
+still crawled, and their links are still followed. Nothing is lost except the
+canonical form, which will be reached anyway if anything links to it.
+
+**A single host producing them in volume is worth looking at.** Group the
+`CanonicalRejected` records by `url` host and by `declared_url` host. One
+source host naming many URLs on one target host is either a badly broken
+template or a deliberate attempt to bar a competitor's URLs from crawls that
+are less careful than this one.
+
+### What to do
+
+Read the events rather than the counter — the counter says something happened
+and the events say what was claimed:
+
+```sh
+# which hosts are making claims, and about whom
+grep '"message": "canonical claim rejected"' crawler.log \
+  | jq -r '[.url, .declared_url] | @tsv'
+```
+
+If it is honest misconfiguration on a site you care about, there is nothing to
+do here: the crawler is already crawling the pages, and the site's own links
+will lead to the canonical form.
+
+If it is a host attempting to poison other crawlers, the crawler has already
+declined. Consider whether that host is worth crawling at all — but that is a
+seed-list decision, not a configuration one.
+
+### Do not
+
+Do not look for a setting that permits cross-host claims. There is not one,
+deliberately. `CRAWLER_CANONICAL_ENABLED=false` disables canonical handling
+entirely; it does not relax the rule, and no setting does.
+
+Do not treat `crawler_canonical_placed_total` being lower than
+`crawler_canonical_honoured_total` as related to this. That gap means honoured
+claims named URLs the crawler had already seen, which is the ordinary state of
+a site that has been crawled through.

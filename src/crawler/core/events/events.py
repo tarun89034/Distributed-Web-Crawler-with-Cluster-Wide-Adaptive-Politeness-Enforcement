@@ -690,6 +690,47 @@ class LinksWithheld(DomainEvent):
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
+class CanonicalHonoured(DomainEvent):
+    """A page named another URL on its own host, and the crawler believed it.
+
+    Published only when the claim moved something: a page naming *itself* —
+    the overwhelming majority — publishes nothing, because an event per page
+    reporting that nothing happened would bury the two cases that matter.
+
+    Attributes:
+        source_url: The page that made the claim.
+        canonical_url: The URL it named, which entered the crawl as an
+            ordinary discovery.
+    """
+
+    source_url: URL
+    canonical_url: URL
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class CanonicalRejected(DomainEvent):
+    """A page named a URL on a host it does not serve, and was refused.
+
+    The security boundary, made observable. A single occurrence is unremarkable
+    — syndicated content and misconfigured CDNs both produce cross-host
+    canonicals honestly — but a host producing them in volume is either
+    misconfigured or trying to bar URLs it does not own from the crawl, and
+    those two are worth telling apart by looking.
+
+    Attributes:
+        source_url: The page that made the claim.
+        declared_url: The URL it named, retained precisely because it was
+            refused: a counter alone would say something happened without
+            saying what, which is not enough to investigate.
+        reason: Why the claim was refused, as a token.
+    """
+
+    source_url: URL
+    declared_url: URL
+    reason: str
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
 class RetryScheduled(DomainEvent):
     """A fetch failed transiently and the URL was requeued for another attempt.
 

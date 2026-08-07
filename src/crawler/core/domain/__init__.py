@@ -1,6 +1,7 @@
 """Domain-level enumerations and vocabulary shared by models and services."""
 
 from crawler.core.domain.enums import (
+    CanonicalOutcome,
     CheckStatus,
     CrawlPriority,
     CrawlStatus,
@@ -14,6 +15,7 @@ from crawler.core.domain.enums import (
 )
 
 __all__ = [
+    "CanonicalOutcome",
     "CheckStatus",
     "CrawlPriority",
     "CrawlStatus",
