@@ -562,12 +562,11 @@ Understanding and extending it:
 | | |
 |---|---|
 | [Architecture](docs/Architecture.md) | Why each subsystem is built the way it is |
-| [Engineering handbook](docs/ENGINEERING_HANDBOOK.md) | The architectural constitution and its rationale |
 | [Product requirements](docs/PRD.md) | What the product is for, and what it is not |
 | [Current project state](docs/CURRENT_PROJECT_STATE.md) | The authoritative implementation status |
 | [Repository statistics](docs/REPOSITORY_STATISTICS.md) | Generated from the source, verified by CI |
 | [Changelog](CHANGELOG.md) | What changed, and when |
-| [CLAUDE.md](CLAUDE.md) | The contributor guide — read before changing anything |
+| [Engineering handbook](docs/ENGINEERING_HANDBOOK.md) | The architectural rules a change must preserve |
 
 Run every quality gate at once — format, lint, types, tests with coverage,
 and the documentation check, in the order CI runs them:
@@ -969,9 +968,10 @@ MIT — see [LICENSE](LICENSE). Runtime dependencies are `aiohttp` (Apache-2.0),
 
 ## Contributing
 
-Read [`CLAUDE.md`](CLAUDE.md) first — it is the contributor guide as much as
-the AI one, and it states the architectural rules a change is expected to
-preserve. Then:
+Read the [Engineering handbook](docs/ENGINEERING_HANDBOOK.md) first —
+particularly *Load-Bearing Invariants*, which lists the properties the
+implementation depends on and what breaks when each is violated. Every one of
+them is guarded by a test. Then:
 
 ```sh
 ./scripts/check.sh   # every quality gate, in the order CI runs them

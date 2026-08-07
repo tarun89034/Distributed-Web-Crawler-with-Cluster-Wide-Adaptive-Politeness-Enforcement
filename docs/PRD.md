@@ -106,7 +106,6 @@ Implementation details, architectural decisions, and engineering rationale are d
 - README.md
 - ENGINEERING_HANDBOOK.md
 - CURRENT_PROJECT_STATE.md
-- CLAUDE.md
 
 ---
 
@@ -2498,7 +2497,6 @@ The following project documentation shall remain current.
 - Product Requirements Document
 - Engineering Handbook
 - Current Project State
-- CLAUDE.md
 
 Documentation is considered part of the product deliverable.
 

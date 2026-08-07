@@ -1,7 +1,7 @@
 """Verify that the documentation's factual claims still match the repository.
 
-`CLAUDE.md` asks contributors to check counts against the repository rather
-than against the previous document, "because copying a figure forward is how a
+The engineering handbook asks contributors to check counts against the
+repository rather than against the previous document, "because copying a figure forward is how a
 document becomes confidently wrong, and it has happened here". It has happened
 here more than once: a README that claimed thirty-nine domain events were
 published when twenty-four were, and a handoff whose two sections disagreed
@@ -377,7 +377,7 @@ def check_internal_links() -> list[Finding]:
     its predecessor's handoff and three documents keep pointing at it.
     """
     findings: list[Finding] = []
-    for path in [_REPOSITORY / "README.md", _REPOSITORY / "CLAUDE.md", *sorted(_DOCS.glob("*.md"))]:
+    for path in [_REPOSITORY / "README.md", *sorted(_DOCS.glob("*.md"))]:
         text = path.read_text(encoding="utf-8")
         for target in re.findall(r"\]\(([^)#:]+\.md)(?:#[^)]*)?\)", text):
             if (path.parent / target).resolve().exists():
@@ -390,22 +390,30 @@ def check_internal_links() -> list[Finding]:
     return findings
 
 
-def handoff_milestone() -> int:
-    """Return ``n`` from the single ``SESSION_HANDOFF_M<n>.md``.
+def handoff_milestone() -> int | None:
+    """Return ``n`` from the session handoff, or ``None`` if there is none.
+
+    ``None`` is the ordinary state of a finished project: session handoffs are
+    a *development* artefact — what the last milestone did and what the next
+    must not break — and a repository with no next milestone has nothing to
+    hand off. They are not published.
+
+    While development is in progress exactly one must exist, and **two is
+    still an error**: it means a milestone forgot to delete its predecessor's,
+    which leaves two documents answering "what happened last" with different
+    answers.
 
     Raises:
-        SystemExit: If there is not exactly one. ``CLAUDE.md`` requires
-            exactly one to exist at a time, and both failures are real: none
-            means a milestone forgot to write its handoff, and two means one
-            forgot to delete its predecessor's — which leaves two documents
-            answering "what happened last" with different answers.
+        SystemExit: If more than one handoff exists.
     """
     handoffs = sorted(_DOCS.glob("SESSION_HANDOFF_M*.md"))
-    if len(handoffs) != 1:
-        names = ", ".join(path.name for path in handoffs) or "none"
+    if not handoffs:
+        return None
+    if len(handoffs) > 1:
+        names = ", ".join(path.name for path in handoffs)
         raise SystemExit(
-            f"check_docs: expected exactly one session handoff, found {len(handoffs)}: {names}.\n"
-            "Each milestone writes its own and deletes its predecessor's."
+            f"check_docs: found {len(handoffs)} session handoffs: {names}.\n"
+            "At most one may exist; each milestone deletes its predecessor's."
         )
     match = re.fullmatch(r"SESSION_HANDOFF_M(\d+)\.md", handoffs[0].name)
     if match is None:  # pragma: no cover - the glob guarantees the shape
@@ -435,7 +443,10 @@ def check_milestone_agreement() -> list[Finding]:
     findings: list[Finding] = []
     handoff = handoff_milestone()
     state = state_milestone()
-    if handoff != state:
+    # Only compared when a handoff exists. A published repository has none —
+    # see `handoff_milestone` — and the README-versus-state check below is the
+    # one that survives development, because both of those documents ship.
+    if handoff is not None and handoff != state:
         findings.append(
             Finding("session handoff", f"milestone {handoff}", f"the state documents M{state}")
         )

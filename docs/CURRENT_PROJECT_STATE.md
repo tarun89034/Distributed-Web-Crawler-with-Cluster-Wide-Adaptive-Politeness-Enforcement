@@ -394,7 +394,8 @@ delivered work as future — one of them wrongly, claiming durability removed a
 drop that durability does not touch.
 
 `check_docs.py` gained four checks so those cannot recur: milestone agreement
-across the handoff, the state document, and the README; a roadmap-freshness
+across the session handoff (when one exists), the state document, and the
+README; a roadmap-freshness
 check that fails when a "remaining" row names an artefact the repository
 already has; a generated `REPOSITORY_STATISTICS.md` verified against the
 source; and a loud failure where one check previously skipped silently.
@@ -439,6 +440,16 @@ iteration (contained, logged, the page's own links still placed); the
 redirect/`robots.txt` boundary is now documented as a known limitation with
 the conservative configuration named; and coverage is measured, gated at 90%,
 and published by CI.
+
+**Published surface.** Development-only documents were removed before
+publication: the contributor-guide file that duplicated the handbook's
+architectural rules, and the session handoff. Handoffs record what one
+milestone did and what the next must not break — useful while work is in
+progress, noise for anyone reading a finished project. The load-bearing
+invariants and subsystem responsibilities they carried now live in
+`ENGINEERING_HANDBOOK.md`, which is where architectural rules belong and
+which is published. `check_docs.py` tolerates zero handoffs and still fails
+on two.
 
 ## Future direction
 

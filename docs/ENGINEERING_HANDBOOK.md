@@ -1189,6 +1189,81 @@ Violation of any invariant should be treated as an architectural defect rather t
 
 ---
 
+# Load-Bearing Invariants
+
+The invariants above are architectural principles. The ones below are
+narrower and harder: properties the *implementation* currently depends on,
+each guarded by a test that fails the build. Breaking one is not a style
+question, and each entry says what breaks.
+
+- **The inspect-to-consume window has no suspension point.** Nothing between
+  `Frontier.peek_candidates` and `Frontier.take` may await I/O, or a
+  concurrent dispatcher could consume an entry other than the one it
+  inspected. This is why the `DispatchGate` and `EventPublisher` ports are
+  synchronous.
+- **Application services never sleep, loop, or hold a timer.** Waiting belongs
+  to `CrawlLoop` and `HeartbeatScheduler`, both in infrastructure.
+- **Core imports no infrastructure**, and `core`/`application` import no
+  storage library.
+- **A subscriber cannot affect the crawl.** Its exceptions are contained; it
+  is never awaited; nothing downstream reads what it did.
+- **The frontier journal is per node.** Two nodes on one file would each
+  recover the other's URLs and crawl domains they do not own.
+- **A canonical claim may only affect URLs on the host that made it.** The
+  seen-URL filter is shared and cannot delete, so a cross-host claim taken at
+  face value would let one page bar arbitrary URLs from the crawl
+  permanently. An honoured claim goes through deduplication and routing like
+  any other discovery — never straight into a frontier — which is also why
+  canonical cycles terminate. It obeys the depth limit through the same call
+  discovered links use.
+- **Non-public addresses are refused on the resolved address**, not on the URL
+  text. A hostname resolving to a private address is an ordinary DNS
+  configuration and an SSRF vector, and it is invisible to any check on the
+  string.
+
+---
+
+# Subsystem Responsibilities
+
+Each subsystem answers one question and declines the adjacent ones. The
+declines matter as much as the answers.
+
+**Parser** — extracts information; never applies crawl policy; records
+`noindex`, `nofollow`, and canonical links and obeys none of them.
+
+**Scheduler** — selects work; never executes work; publishes nothing between
+`peek_candidates` and `take`.
+
+**Networking** — transports messages; never computes ownership.
+
+**Robots Policy** — decides *whether* a URL may be fetched; never decides
+*when*, which is the Politeness Controller's.
+
+**Canonical Policy** — decides whether a page's `<link rel="canonical">` claim
+may be believed; honours one only when it names the host that made it. That
+rule is a **security boundary**, not a preference, and is not configurable. It
+never places anything itself: an honoured claim is handed back and enters the
+crawl as an ordinary discovery.
+
+**Address Guard** — decides whether an address may be connected to at all.
+Lives in the HTTP layer, checks the resolved address, and is not the
+application's business.
+
+**Politeness Controller** — decides *when* a domain may be contacted; holds
+every reason a domain waits and applies the longest of them.
+
+**Event Dispatcher** — carries published facts to subscribers; never lets a
+subscriber affect the crawl.
+
+**Infrastructure** — implements Ports; contains no business logic.
+
+**Application Services** — orchestrate workflows; do not implement domain
+algorithms; publish events through `EventPublisher` and never subscribe.
+
+**Subscribers** — observe; never act.
+
+---
+
 # Extensibility Strategy
 
 Future features should integrate by extending existing subsystem boundaries rather than bypassing them.
@@ -1488,8 +1563,13 @@ Benchmarks.md                what is measured, and how to read it
 Release.md                   release checklist and versioning policy
 REPOSITORY_STATISTICS.md     generated — never edited by hand
 FINAL_PROJECT_SUMMARY.md     the project, summarised
-SESSION_HANDOFF_M<n>.md      exactly one exists; each milestone replaces it
 ```
+
+**Session handoffs are not published.** While a milestone is in progress a
+single `SESSION_HANDOFF_M<n>.md` records what the last one did and what the
+next must not break, and each milestone deletes its predecessor's. They are a
+development artefact: a finished repository has none, and `check_docs.py`
+tolerates zero while still failing on two.
 
 Documentation should evolve alongside architecture. `scripts/check_docs.py`
 is the gate that fails the build when it has not.

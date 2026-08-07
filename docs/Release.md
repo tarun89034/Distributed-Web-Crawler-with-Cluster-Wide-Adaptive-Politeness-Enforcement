@@ -45,7 +45,9 @@ Then the parts a machine cannot judge:
 - [ ] **`docs/CURRENT_PROJECT_STATE.md` describes the release**, not the
       milestone before it. Its counts are checked mechanically; its prose is
       not.
-- [ ] **Exactly one `docs/SESSION_HANDOFF_M<n>.md` exists.**
+- [ ] **At most one `docs/SESSION_HANDOFF_M<n>.md` exists**, and none if
+      development has stopped — handoffs are a development artefact and are
+      not part of a published release.
 - [ ] **The README's quick start was run on a clean checkout**, by someone
       following it literally rather than from memory. This catches more real
       problems than any other item on this page.

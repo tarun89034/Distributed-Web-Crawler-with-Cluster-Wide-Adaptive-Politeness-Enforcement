@@ -288,7 +288,6 @@ strengthen the architecture, or only add to it?
 | [README.md](../README.md) | Run it |
 | [ARCHITECTURE_OVERVIEW.md](ARCHITECTURE_OVERVIEW.md) | See it |
 | [Architecture.md](Architecture.md) | Understand why it is shaped this way |
-| [ENGINEERING_HANDBOOK.md](ENGINEERING_HANDBOOK.md) | Understand the principles behind that |
 | [PRD.md](PRD.md) | Understand what it is for |
 | [CURRENT_PROJECT_STATE.md](CURRENT_PROJECT_STATE.md) | Know what exists |
-| [CLAUDE.md](../CLAUDE.md) | Change something |
+| [ENGINEERING_HANDBOOK.md](ENGINEERING_HANDBOOK.md) | Change something |
