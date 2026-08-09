@@ -46,6 +46,13 @@ PROBES: Final = 200_000
 REDIS_OPERATIONS: Final = 5_000
 TARGET_FALSE_POSITIVE_RATE: Final = 0.01
 
+#: How many deduplication calls are in flight at once in the concurrent phase.
+#: Each one holds a pooled connection for the length of its transaction, so the
+#: pool below is sized to match: redis-py's pool does not queue, it raises
+#: ``MaxConnectionsError`` the moment a caller asks for one connection more
+#: than it holds. Two numbers that must agree, kept as one.
+REDIS_CONCURRENCY: Final = 64
+
 _logger = get_logger("benchmark.bloom")
 
 
@@ -207,7 +214,7 @@ def redis_settings() -> RedisConfig:
         db=int(os.environ.get("CRAWLER_REDIS_DB", "0")),
         password=os.environ.get("CRAWLER_REDIS_PASSWORD"),
         connection_timeout_seconds=2.0,
-        max_connections=32,
+        max_connections=REDIS_CONCURRENCY,
         max_retry_attempts=1,
         retry_base_delay_seconds=0.05,
         retry_max_delay_seconds=1.0,
@@ -254,13 +261,12 @@ async def measure_redis() -> None:
             await service.check_and_add(a_url(index))
         report("lookup (redis, sequential)", REDIS_OPERATIONS, time.perf_counter() - start)
 
-        concurrency = 64
         start = time.perf_counter()
-        for offset in range(0, REDIS_OPERATIONS, concurrency):
-            batch = range(offset, min(offset + concurrency, REDIS_OPERATIONS))
+        for offset in range(0, REDIS_OPERATIONS, REDIS_CONCURRENCY):
+            batch = range(offset, min(offset + REDIS_CONCURRENCY, REDIS_OPERATIONS))
             await asyncio.gather(*(service.check_and_add(a_url(i + INSERTS)) for i in batch))
         report(
-            "insert (redis, 64 at once)",
+            f"insert (redis, {REDIS_CONCURRENCY} at once)",
             REDIS_OPERATIONS,
             time.perf_counter() - start,
         )
